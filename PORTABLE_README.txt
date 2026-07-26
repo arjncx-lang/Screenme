@@ -1,10 +1,10 @@
-Screenme — portable package
+Screenme - portable package
 ===========================
 
 Requirements
 - Windows 10/11
 - Python 3.10+ installed and on PATH
-  (https://www.python.org/downloads/  — tick "Add to PATH")
+  (https://www.python.org/downloads/  - tick "Add to PATH")
 
 First time
 1. Double-click  setup.bat

@@ -2,7 +2,7 @@
 
 Local Windows screen recorder with a transparent control bar that stays **out of the recording**, dual audio (mic + system), HD capture, session folders, and step screenshots.
 
-Everything runs **on your PC** — no cloud upload.
+Everything runs **on your PC** - no cloud upload.
 
 ## Features
 
@@ -66,6 +66,6 @@ python -m app.main
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT - see [LICENSE](LICENSE).
 
 FFmpeg is under its own licenses (GPL/LGPL depending on build). See the FFmpeg project for details.
