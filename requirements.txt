@@ -1,0 +1,5 @@
+PySide6>=6.6.0
+numpy>=1.26.0
+sounddevice>=0.4.6
+soundcard>=0.4.3
+pynput>=1.7.6
