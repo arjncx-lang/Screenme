@@ -296,10 +296,13 @@ class DualAudioRecorder:
 
                         if not chunks:
                             continue
-                        mixed = chunks[0]
+                        # Align all chunks to the shortest block to prevent
+                        # A/V drift caused by variable device buffer sizes.
+                        n = min(len(c) for c in chunks)
+                        mixed = chunks[0][:n].copy()  # copy() avoids mutating source array
                         for c in chunks[1:]:
-                            n = min(len(mixed), len(c))
-                            mixed = mixed[:n] + c[:n]
+                            mixed += c[:n]  # in-place sum; each source already volume-scaled
+                        # Hard-clip the combined signal so int16 never wraps
                         mixed = np.clip(mixed, -1.0, 1.0)
                         pcm = (mixed * 32767.0).astype(np.int16)
                         wf.writeframes(pcm.tobytes())

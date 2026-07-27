@@ -13,6 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from app.core.paths import bin_dir
+from app.core.cpu_detect import preferred_hw_encoder_order
 
 log = logging.getLogger("screenme.ffmpeg")
 
@@ -103,6 +104,63 @@ def _run(ffmpeg: Path, args: list[str], timeout: float = 25.0) -> tuple[int, str
     return proc.returncode, out
 
 
+# ── Encoder cache helpers ────────────────────────────────────────────────────
+
+def _encoder_cache_path() -> Path:
+    from app.core.paths import config_dir
+    return config_dir() / "encoder_cache.json"
+
+
+def _load_encoder_cache(ffmpeg_version: str, cpu_vendor: str) -> list[str] | None:
+    """Return cached working-encoder list if cache key matches, else None."""
+    import json
+    try:
+        p = _encoder_cache_path()
+        if not p.exists():
+            return None
+        data = json.loads(p.read_text(encoding="utf-8"))
+        key = f"{ffmpeg_version}_{cpu_vendor}"
+        if data.get("key") == key:
+            cached = data.get("working_encoders")
+            if isinstance(cached, list) and cached:
+                log.info("Encoder cache hit (%s): %s", key, cached)
+                return cached
+    except Exception as exc:
+        log.debug("Encoder cache load failed: %s", exc)
+    return None
+
+
+def _save_encoder_cache(ffmpeg_version: str, cpu_vendor: str, working: list[str]) -> None:
+    """Persist working encoder list so the next launch skips the slow probe."""
+    import json
+    try:
+        p = _encoder_cache_path()
+        key = f"{ffmpeg_version}_{cpu_vendor}"
+        p.write_text(
+            json.dumps({"key": key, "working_encoders": working}, indent=2),
+            encoding="utf-8",
+        )
+        log.info("Encoder cache saved (%s): %s", key, working)
+    except Exception as exc:
+        log.debug("Encoder cache save failed: %s", exc)
+
+
+def clear_encoder_cache() -> None:
+    """Delete the on-disk encoder cache and clear the in-memory LRU cache.
+
+    Call this before re-probing (e.g. after a GPU driver update or when the
+    user explicitly requests a re-probe from Settings → Advanced).
+    """
+    try:
+        p = _encoder_cache_path()
+        if p.exists():
+            p.unlink()
+            log.info("Encoder cache deleted")
+    except Exception as exc:
+        log.debug("Could not delete encoder cache: %s", exc)
+    find_ffmpeg_info.cache_clear()
+
+
 def _probe(path: Path) -> FFmpegInfo | None:
     code, out = _run(path, ["-hide_banner", "-version"])
     m = re.search(r"ffmpeg version\s+(\S+)", out)
@@ -134,13 +192,32 @@ def _probe(path: Path) -> FFmpegInfo | None:
         has_wasapi=has_wasapi,
         has_ddagrab=has_ddagrab,
     )
-    info.working_encoders = _probe_working_encoders(path, encoders)
+
+    # Use persistent encoder cache to skip the slow per-encoder probe on repeat
+    # launches. Cache is keyed by (FFmpeg version + CPU vendor) so it
+    # auto-invalidates when FFmpeg or the GPU driver changes.
+    from app.core.cpu_detect import get_cpu_vendor
+    cpu_vendor = get_cpu_vendor()
+    cached = _load_encoder_cache(version, cpu_vendor)
+    if cached is not None:
+        info.working_encoders = cached
+    else:
+        working = _probe_working_encoders(path, encoders)
+        _save_encoder_cache(version, cpu_vendor, working)
+        info.working_encoders = working
+
     return info
 
 
 def _probe_working_encoders(ffmpeg: Path, available: set[str]) -> list[str]:
-    """Actually try opening each encoder (NVENC often listed but driver-blocked)."""
-    order = ["h264_nvenc", "h264_qsv", "h264_amf", "libx264"]
+    """Actually try opening each encoder (NVENC often listed but driver-blocked).
+
+    The probe order is determined by the CPU vendor detected at startup:
+      Intel  → h264_qsv first  (Quick Sync)
+      AMD    → h264_amf first  (AMF / VCE)
+      Other  → h264_nvenc first (NVIDIA or unknown)
+    """
+    order = preferred_hw_encoder_order()
     working: list[str] = []
     creation = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0  # type: ignore[attr-defined]
 

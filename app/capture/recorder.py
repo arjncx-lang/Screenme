@@ -246,6 +246,20 @@ class ScreenRecorder:
                 "This FFmpeg build lacks gdigrab (Windows screen capture)."
             )
 
+        # Disk-space guard: fail early with a clear message rather than letting
+        # FFmpeg silently die mid-recording when the drive fills up.
+        try:
+            import shutil as _shutil
+            free_bytes = _shutil.disk_usage(self.settings.output_dir).free
+            if free_bytes < 512 * 1024 * 1024:  # 512 MB threshold
+                raise RuntimeError(
+                    f"Low disk space: only {free_bytes // (1024 * 1024)} MB free "
+                    f"in {self.settings.output_dir}. "
+                    "Free at least 512 MB and try again."
+                )
+        except OSError:
+            pass  # Network drive or permission issue — proceed optimistically
+
         stamp = f"{int(time.time() * 1000)}_{len(self._segments)}"
         video_out = temp_dir() / f"seg_{stamp}.mkv"
         audio_out = temp_dir() / f"seg_{stamp}.wav"
@@ -325,6 +339,15 @@ class ScreenRecorder:
                     except Exception:
                         pass
                     self._audio = None
+                # Stop the audio capture thread so it doesn't keep running
+                # (consuming CPU and writing to the WAV) after FFmpeg has crashed.
+                if self._audio:
+                    try:
+                        self._audio.stop(timeout=2)
+                    except Exception:
+                        pass
+                    self._audio = None
+
                 hint = self._friendly_ffmpeg_error(tail)
                 self._set_state(
                     RecorderState.ERROR,

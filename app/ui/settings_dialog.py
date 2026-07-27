@@ -300,6 +300,45 @@ class SettingsDialog(QDialog):
             ff_label.setStyleSheet("color:#ff5252;")
         ff_label.setWordWrap(True)
         form.addRow(ff_label)
+
+        # CPU vendor + recommended encoder (informational)
+        try:
+            from app.core.cpu_detect import get_cpu_vendor, preferred_hw_encoder_order
+            from app.core.ffmpeg_finder import encoder_label as _enc_label
+            cpu_vendor = get_cpu_vendor()
+            enc_order = preferred_hw_encoder_order()
+            primary_enc = enc_order[0] if enc_order else "libx264"
+            cpu_text = (
+                f"CPU: {cpu_vendor.upper() if cpu_vendor != 'unknown' else 'Unknown'}"
+                f"  →  Preferred encoder: {_enc_label(primary_enc)}"
+            )
+        except Exception:
+            cpu_text = "CPU: detection unavailable"
+        cpu_info_lbl = QLabel(cpu_text)
+        cpu_info_lbl.setStyleSheet("color:#81c784; font-size:11px; font-weight:600;")
+        cpu_info_lbl.setWordWrap(True)
+        form.addRow(cpu_info_lbl)
+
+        # Re-probe encoders (useful after GPU driver update)
+        self._reprobe_status_lbl = QLabel("")
+        self._reprobe_status_lbl.setStyleSheet("color:#9aa0a6; font-size:11px;")
+        reprobe_btn = QPushButton("Re-probe encoders…")
+        reprobe_btn.setToolTip(
+            "Clear the encoder cache and re-detect which GPU encoders work on this machine.\n"
+            "This may take up to 20 seconds."
+        )
+        reprobe_btn.clicked.connect(self._reprobe_encoders)
+        reprobe_row = QHBoxLayout()
+        reprobe_row.addWidget(reprobe_btn)
+        reprobe_row.addWidget(self._reprobe_status_lbl, 1)
+        form.addRow("", reprobe_row)
+
+        # Reset to factory defaults
+        reset_btn = QPushButton("Reset to defaults")
+        reset_btn.setToolTip("Restore all settings to their factory defaults.")
+        reset_btn.clicked.connect(self._on_reset_defaults)
+        form.addRow("", reset_btn)
+
         return w
 
     # ── helpers ─────────────────────────────────────────────────
@@ -313,6 +352,39 @@ class SettingsDialog(QDialog):
         custom = self.resolution.currentData() == "custom"
         self.custom_w.setEnabled(custom)
         self.custom_h.setEnabled(custom)
+
+    def _reprobe_encoders(self) -> None:
+        """Clear the encoder cache and re-run the working-encoder probe."""
+        from app.core.ffmpeg_finder import clear_encoder_cache, find_ffmpeg_info, encoder_label
+        self._reprobe_status_lbl.setText("Probing… (may take ~20 s)")
+        QApplication.processEvents()  # paint the label before blocking
+        clear_encoder_cache()
+        info = find_ffmpeg_info()  # fresh probe (synchronous; user clicked knowingly)
+        if info:
+            names = info.working_encoders or ["libx264"]
+            # Refresh the codec dropdown in Video tab
+            self.codec.clear()
+            self.codec.addItem(encoder_label("auto"), "auto")
+            for name in names:
+                self.codec.addItem(encoder_label(name), name)
+            self._select_data(self.codec, self.settings.video_codec)
+            self._reprobe_status_lbl.setText(f"Done: {', '.join(names)}")
+        else:
+            self._reprobe_status_lbl.setText("FFmpeg not found")
+
+    def _on_reset_defaults(self) -> None:
+        """Restore all settings to factory defaults."""
+        from PySide6.QtWidgets import QMessageBox
+        ans = QMessageBox.question(
+            self,
+            "Reset to Defaults",
+            "Reset all settings to factory defaults?\nThis cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            from app.core.settings import Settings as _Settings
+            self.settings = _Settings()
+            self._load_into_ui()
 
     def _pick_region(self) -> None:
         self.hide()

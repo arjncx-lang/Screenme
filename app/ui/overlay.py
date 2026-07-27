@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from pathlib import Path
 
@@ -58,6 +59,7 @@ class ControlOverlay(QWidget):
         self._drag_pos: QPoint | None = None
         self._excluded = False
         self._tray: QSystemTrayIcon | None = None
+        self._finalizing = False  # True while recorder.stop() runs in background
 
         self.setObjectName("OverlayRoot")
         self.setWindowTitle("Screenme")
@@ -289,43 +291,35 @@ class ControlOverlay(QWidget):
 
     @Slot()
     def stop_record(self) -> None:
-        # Reset timer immediately so user sees recording is done
+        """Stop the active recording without blocking the UI.
+
+        recorder.stop() can take up to 23 seconds (FFmpeg drain + audio join +
+        muxing).  We run it in a daemon thread; the recorder's status callback
+        signals back to _apply_status on the main thread when done.
+        """
+        if self._finalizing:
+            return  # Already stopping — ignore double-click / hotkey race
+        self._finalizing = True
         self._reset_timer_ui()
         self.meta.setText("Finalizing…")
         self.btn_record.setEnabled(False)
         self.btn_pause.setEnabled(False)
         self.btn_stop.setEnabled(False)
-        QApplication.processEvents()
-        try:
-            path = self.recorder.stop()
-            self._reset_timer_ui()
-            if path:
-                folder = path.parent.name
-                self.meta.setText(f"Saved · {folder}")
-                if self._tray:
-                    self._tray.showMessage(
-                        "Screenme",
-                        f"Recording saved:\n{path.parent}\n{path.name}",
-                        QSystemTrayIcon.MessageIcon.Information,
-                        4000,
-                    )
-            else:
-                self.meta.setText("Ready")
-        except Exception as exc:
-            log.exception("stop failed")
-            self._reset_timer_ui()
-            QMessageBox.warning(self, "Stop error", str(exc))
-        finally:
-            self.btn_record.setEnabled(True)
-            self.btn_pause.setEnabled(False)
-            self.btn_pause.setText("Pause")
-            self.btn_stop.setEnabled(False)
-            self.btn_record.setText("Record")
-            self.btn_record.setProperty("recording", "false")
-            self.btn_record.style().unpolish(self.btn_record)
-            self.btn_record.style().polish(self.btn_record)
-            self.dot.setStyleSheet("color:#666; font-size:16px;")
-            self._reset_timer_ui()
+        # Buttons are re-enabled by _apply_status when the recorder reaches
+        # IDLE or ERROR state (called via the status_received signal).
+
+        def _worker() -> None:
+            try:
+                self.recorder.stop()
+            except Exception as exc:
+                log.exception("stop worker failed")
+                # Manufacture an ERROR status so _apply_status can recover the UI
+                from app.capture.recorder import RecorderStatus, RecorderState
+                self.status_received.emit(
+                    RecorderStatus(state=RecorderState.ERROR, error=str(exc))
+                )
+
+        threading.Thread(target=_worker, daemon=True, name="screenme-stop").start()
 
     @Slot()
     def toggle_pause(self) -> None:
@@ -503,9 +497,19 @@ class ControlOverlay(QWidget):
             self.btn_stop.setEnabled(True)
             # Don't overwrite screenshot confirmation while toast is up
             if not self.shot_toast.isVisible():
-                fps = f" · {status.fps:.0f} fps" if status.fps else ""
+                fps = status.fps
+                target_fps = max(1, int(self.settings.framerate))
+                fps_str = f" · {fps:.0f} fps" if fps else ""
                 enc = f" · {status.encoder}" if status.encoder else ""
-                self.meta.setText(f"Recording{fps}{enc}")
+                self.meta.setText(f"Recording{fps_str}{enc}")
+                # Low-FPS warning: turn dot orange when FPS drops >30% below target
+                if fps and fps < target_fps * 0.70:
+                    self.dot.setStyleSheet("color:#ffb300; font-size:16px;")
+                    self.meta.setText(
+                        f"Recording ⚠ {fps:.0f}/{target_fps} fps (system overloaded?){enc}"
+                    )
+                else:
+                    self.dot.setStyleSheet("color:#ff3b30; font-size:16px;")
         elif st == RecorderState.PAUSED:
             self.dot.setStyleSheet("color:#ffb300; font-size:16px;")
             self.btn_record.setText("Paused")
@@ -537,6 +541,8 @@ class ControlOverlay(QWidget):
             self.btn_pause.setEnabled(False)
             self.btn_stop.setEnabled(False)
             self.meta.setText(status.error or "Error")
+            if self._finalizing:
+                self._finalizing = False  # unblock future stop attempts
             if status.error:
                 QMessageBox.warning(self, "Recording error", status.error)
         else:  # IDLE
@@ -550,6 +556,17 @@ class ControlOverlay(QWidget):
             self.btn_pause.setEnabled(False)
             self.btn_pause.setText("Pause")
             self.btn_stop.setEnabled(False)
+            # If we were finalizing, show tray notification and clear the flag
+            if self._finalizing:
+                self._finalizing = False
+                if status.output_path and self._tray:
+                    path = Path(status.output_path)
+                    self._tray.showMessage(
+                        "Screenme",
+                        f"Recording saved:\n{path.parent}\n{path.name}",
+                        QSystemTrayIcon.MessageIcon.Information,
+                        4000,
+                    )
             if status.message:
                 self.meta.setText(status.message)
             else:
@@ -572,8 +589,14 @@ class ControlOverlay(QWidget):
         if not path.exists():
             path = Path(self.settings.output_dir)
         path.mkdir(parents=True, exist_ok=True)
-        import os
-        os.startfile(str(path))  # noqa: S606
+        try:
+            os.startfile(str(path))  # noqa: S606
+        except OSError as exc:
+            log.warning("Cannot open folder %s: %s", path, exc)
+            QMessageBox.warning(
+                self, "Cannot open folder",
+                f"Could not open:\n{path}\n\n{exc}"
+            )
 
     def _quit_app(self) -> None:
         if self.recorder.is_active():
@@ -588,7 +611,13 @@ class ControlOverlay(QWidget):
             if ans == QMessageBox.StandardButton.Cancel:
                 return
             if ans == QMessageBox.StandardButton.Yes:
-                self.stop_record()
+                # Call recorder.stop() directly (synchronous) so the file is
+                # fully written before the process exits.  The brief freeze on
+                # quit is acceptable; async stop would race with app.quit().
+                try:
+                    self.recorder.stop()
+                except Exception:
+                    pass
             else:
                 self.recorder.force_abort()
         self.request_quit.emit()

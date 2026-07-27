@@ -52,3 +52,26 @@ def temp_dir() -> Path:
     path = config_dir() / "temp"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def clean_stale_temp_files(max_age_hours: float = 2.0) -> int:
+    """
+    Delete orphaned temp segments left by a previous crash.
+
+    Segments older than *max_age_hours* are safe to remove because any
+    active recording would have updated them within the last few seconds.
+    Returns the number of files deleted.
+    """
+    import time
+    td = temp_dir()
+    deleted = 0
+    cutoff = time.time() - max_age_hours * 3600
+    for pattern in ("seg_*.mkv", "seg_*.wav", "mux_*.mp4", "mux_*.mkv", "concat_*.txt"):
+        for p in td.glob(pattern):
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+                    deleted += 1
+            except Exception:
+                pass
+    return deleted

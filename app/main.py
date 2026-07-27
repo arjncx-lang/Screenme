@@ -26,6 +26,17 @@ def main() -> int:
     log = logging.getLogger("screenme")
     log.info("Screenme starting")
 
+    # Detect CPU vendor early so FFmpeg picks the right GPU encoder
+    from app.core.cpu_detect import get_cpu_vendor
+    cpu_vendor = get_cpu_vendor()
+    log.info("CPU vendor: %s", cpu_vendor.upper())
+
+    # Clean up orphaned temp segments from previous crashes
+    from app.core.paths import clean_stale_temp_files
+    stale = clean_stale_temp_files()
+    if stale:
+        log.info("Cleaned %d stale temp file(s) from a previous crash", stale)
+
     # High-DPI
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
