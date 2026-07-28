@@ -311,18 +311,47 @@ class DualAudioRecorder:
             self._error = str(exc)
             log.exception("Audio capture failed")
 
+
     def _open_mic(self, sc):
         chosen = pick_preferred_microphone(sc, self.mic_name)
         if chosen is None:
             log.warning("No microphones found")
             return None
-        self._active_mic_name = chosen.name
-        log.info(
-            "Using microphone: %s (%s)",
-            chosen.name,
-            "external" if is_external_mic(chosen.name) else "built-in",
-        )
-        return chosen.recorder(samplerate=self.sample_rate, channels=2)
+
+        # Build a candidate list: preferred mic first, then others as fallback
+        all_mics = list(sc.all_microphones(include_loopback=False))
+        candidates = [chosen] + [m for m in all_mics if m.name != chosen.name]
+
+        for mic in candidates:
+            # Try stereo first; some devices report a non-extensible PCM format
+            # that soundcard rejects with an AssertionError on channels=2.
+            # Mono usually works in that case.
+            for ch in (2, 1):
+                try:
+                    rec = mic.recorder(samplerate=self.sample_rate, channels=ch)
+                    self._active_mic_name = mic.name
+                    log.info(
+                        "Using microphone: %s (%s, %s)",
+                        mic.name,
+                        "external" if is_external_mic(mic.name) else "built-in",
+                        f"ch={ch}",
+                    )
+                    return rec
+                except AssertionError:
+                    # soundcard format assertion: device uses non-extensible PCM
+                    log.warning(
+                        "Mic %r rejected channels=%d (non-extensible PCM format); %s",
+                        mic.name,
+                        ch,
+                        "retrying mono" if ch == 2 else "trying next mic",
+                    )
+                except Exception as exc:
+                    log.warning("Mic %r open failed (ch=%d): %s", mic.name, ch, exc)
+                    break  # Non-assertion error — don't retry different channels
+
+        log.warning("All microphones failed to open; recording without mic audio")
+        return None
+
 
     def _open_loopback(self, sc):
         all_lb = [

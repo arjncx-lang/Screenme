@@ -216,15 +216,17 @@ def _probe_working_encoders(ffmpeg: Path, available: set[str]) -> list[str]:
       Intel  → h264_qsv first  (Quick Sync)
       AMD    → h264_amf first  (AMF / VCE)
       Other  → h264_nvenc first (NVIDIA or unknown)
+
+    All encoders are probed **in parallel** so total wait = slowest single
+    probe rather than the sum.  Timeout reduced to 8 s — hardware encoders
+    either initialise quickly or hang; 8 s is ample for a genuine driver.
     """
     order = preferred_hw_encoder_order()
-    working: list[str] = []
     creation = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0  # type: ignore[attr-defined]
 
-    for name in order:
+    def _try(name: str) -> bool:
         if name not in available and name != "libx264":
-            continue
-        # libx264 should always be tried last even if listing missed it
+            return False
         try:
             with tempfile.TemporaryDirectory() as td:
                 out = Path(td) / "t.mp4"
@@ -259,24 +261,36 @@ def _probe_working_encoders(ffmpeg: Path, available: set[str]) -> list[str]:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=20,
+                    timeout=8,          # reduced from 20 s; parallel so no extra cost
                     creationflags=creation,
                 )
                 if proc.returncode == 0 and out.is_file() and out.stat().st_size > 0:
-                    working.append(name)
                     log.info("Encoder OK: %s", name)
-                else:
-                    log.info(
-                        "Encoder unavailable: %s (%s)",
-                        name,
-                        (proc.stderr or "")[:200],
-                    )
+                    return True
+                log.info(
+                    "Encoder unavailable: %s (%s)",
+                    name,
+                    (proc.stderr or "")[:200],
+                )
+                return False
         except Exception as exc:
             log.info("Encoder probe failed %s: %s", name, exc)
+            return False
 
+    # Run all probes concurrently — total wait = max(individual) not sum
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    results: dict[str, bool] = {}
+    with ThreadPoolExecutor(max_workers=len(order), thread_name_prefix="enc-probe") as ex:
+        futures = {ex.submit(_try, name): name for name in order}
+        for future in as_completed(futures):
+            results[futures[future]] = future.result()
+
+    # Preserve the priority order defined by preferred_hw_encoder_order()
+    working = [name for name in order if results.get(name)]
     if not working:
         working = ["libx264"]
     return working
+
 
 
 def pick_video_encoder(preferred: str, use_hw: bool, info: FFmpegInfo | None) -> str:
