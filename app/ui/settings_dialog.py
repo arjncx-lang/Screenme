@@ -219,6 +219,9 @@ class SettingsDialog(QDialog):
             self.sample_rate.addItem(f"{r} Hz", r)
         form.addRow("Sample rate", self.sample_rate)
 
+        self.mic_noise_reduction = QCheckBox("Enable AI Noise Reduction (removes background hum/hiss)")
+        form.addRow("", self.mic_noise_reduction)
+
         refresh = QPushButton("Refresh devices")
         refresh.clicked.connect(self._refresh_audio_devices)
         form.addRow("", refresh)
@@ -472,6 +475,7 @@ class SettingsDialog(QDialog):
         self.sys_vol.setValue(s.system_volume)
         self._select_data(self.audio_bitrate, s.audio_bitrate_kbps)
         self._select_data(self.sample_rate, s.sample_rate)
+        self.mic_noise_reduction.setChecked(s.mic_noise_reduction)
 
         self.output_dir.setText(s.output_dir)
         self.filename_pattern.setText(s.filename_pattern)
@@ -516,6 +520,7 @@ class SettingsDialog(QDialog):
         s.system_volume = self.sys_vol.value()
         s.audio_bitrate_kbps = int(self.audio_bitrate.currentData() or 192)
         s.sample_rate = int(self.sample_rate.currentData() or 48000)
+        s.mic_noise_reduction = self.mic_noise_reduction.isChecked()
 
         s.output_dir = self.output_dir.text().strip() or s.output_dir
         s.filename_pattern = self.filename_pattern.text().strip() or s.filename_pattern

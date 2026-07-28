@@ -644,6 +644,10 @@ class ScreenRecorder:
                 "copy",
                 "-c:a",
                 "aac",
+            ]
+            if self.settings.mic_noise_reduction:
+                cmd += ["-af", "afftdn=nf=-25"]
+            cmd += [
                 "-b:a",
                 f"{max(64, int(self.settings.audio_bitrate_kbps))}k",
                 "-ar",

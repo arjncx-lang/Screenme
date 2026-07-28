@@ -43,6 +43,7 @@ class Settings:
     system_volume: float = 1.0
     audio_bitrate_kbps: int = 192
     sample_rate: int = 48000
+    mic_noise_reduction: bool = False  # Apply FFmpeg afftdn (AI noise reduction)
 
     # Output
     output_dir: str = field(default_factory=lambda: str(default_output_dir()))
