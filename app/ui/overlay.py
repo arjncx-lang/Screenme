@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 
 from app.capture.recorder import RecorderState, RecorderStatus, ScreenRecorder
 from app.capture.screenshot import capture_screenshot, default_screenshot_path
-from app.core.ffmpeg_finder import find_ffmpeg_info
+from app.core.ffmpeg_finder import ffmpeg_unavailable_message, find_ffmpeg_info
 from app.core.paths import bin_dir
 from app.core.settings import Settings
 from app.ui.icons import app_icon, logo_pixmap
@@ -99,7 +99,6 @@ class ControlOverlay(QWidget):
         # Probe FFmpeg in background so the overlay appears immediately
         self.meta.setText("Checking FFmpeg…")
         self.btn_record.setEnabled(False)
-        self.btn_shot.setEnabled(False)
         self._probe_ffmpeg_async(warn_if_missing=True)
 
     def _fixed_btn(self, btn: QPushButton, w: int, h: int = 30) -> QPushButton:
@@ -255,7 +254,11 @@ class ControlOverlay(QWidget):
 
     def _probe_ffmpeg_async(self, *, warn_if_missing: bool = False) -> None:
         def _worker() -> None:
-            info = find_ffmpeg_info()
+            try:
+                info = find_ffmpeg_info()
+            except Exception:
+                log.exception("Background FFmpeg probe failed unexpectedly")
+                info = None
             self.ffmpeg_probed.emit(info, warn_if_missing)
 
         threading.Thread(target=_worker, daemon=True, name="screenme-ffprobe").start()
@@ -264,25 +267,20 @@ class ControlOverlay(QWidget):
     def _on_ffmpeg_probed(self, info: object, warn_if_missing: bool) -> None:
         self._apply_ffmpeg_badge(info)
         if not info and warn_if_missing:
-            QMessageBox.warning(
-                self,
-                "FFmpeg not found",
-                "Screenme needs FFmpeg to record.\n\n"
-                f"Copy ffmpeg.exe into:\n{bin_dir()}\n\n"
-                "Download: https://www.gyan.dev/ffmpeg/builds/\n"
-                "(essentials build is enough)",
-            )
+            _, title, body = ffmpeg_unavailable_message()
+            QMessageBox.warning(self, title, body)
 
     def _apply_ffmpeg_badge(self, info: object) -> None:
+        self.btn_shot.setEnabled(True)
         if not info:
-            self.meta.setText("FFmpeg missing — see Settings → Advanced")
-            self.btn_record.setEnabled(False)
-            self.btn_shot.setEnabled(False)
+            badge, _, _ = ffmpeg_unavailable_message()
+            self.meta.setText(badge)
+            if not (self.recorder.is_active() or self._starting or self._finalizing):
+                self.btn_record.setEnabled(True)
         else:
             if not (self.recorder.is_active() or self._starting or self._finalizing):
                 self.meta.setText("Ready")
                 self.btn_record.setEnabled(True)
-            self.btn_shot.setEnabled(True)
 
     def _refresh_ffmpeg_badge(self) -> None:
         self._apply_ffmpeg_badge(find_ffmpeg_info())
@@ -322,19 +320,16 @@ class ControlOverlay(QWidget):
             return
         info = find_ffmpeg_info()
         if not info:
-            # FFmpeg may have been added since launch; the lookup result is cached
+            # FFmpeg may have been added or finished AV scan since launch; retry cleanly
+            self.meta.setText("Checking FFmpeg…")
+            self.btn_record.setEnabled(False)
+            QApplication.processEvents()
             find_ffmpeg_info.cache_clear()
             info = find_ffmpeg_info()
-            self._refresh_ffmpeg_badge()
+            self._apply_ffmpeg_badge(info)
         if not info:
-            QMessageBox.critical(
-                self,
-                "FFmpeg required",
-                "FFmpeg was not found.\n\n"
-                "Place ffmpeg.exe in:\n"
-                f"  {bin_dir()}\n\n"
-                "Or install FFmpeg system-wide and restart Screenme.",
-            )
+            _, title, body = ffmpeg_unavailable_message()
+            QMessageBox.critical(self, title, body)
             return
 
         self.recorder.settings = self.settings
@@ -773,6 +768,8 @@ class ControlOverlay(QWidget):
                 self.settings.save()
             except Exception as exc:
                 log.warning("Settings auto-save failed: %s", exc)
+        else:
+            self._refresh_ffmpeg_badge()
 
     @Slot()
     def open_output_folder(self) -> None:

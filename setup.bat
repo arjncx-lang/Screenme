@@ -29,6 +29,9 @@ echo.
 if not exist "bin\ffmpeg.exe" (
   echo Downloading FFmpeg into bin\...
   python tools\download_ffmpeg.py
+  if errorlevel 1 (
+    echo WARNING: Automatic FFmpeg download failed. Copy ffmpeg.exe into bin\ manually or re-run tools\download_ffmpeg.py.
+  )
   echo.
 )
 

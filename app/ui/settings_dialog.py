@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.capture.devices import list_monitors
-from app.core.ffmpeg_finder import encoder_label, find_ffmpeg_info
+from app.core.ffmpeg_finder import encoder_label, find_ffmpeg_info, last_ffmpeg_probe_error
 from app.core.hotkeys import validate_hotkey
 from app.core.settings import Settings
 from app.ui.region_select import RegionSelector
@@ -305,7 +305,11 @@ class SettingsDialog(QDialog):
         if info:
             ff_label = QLabel(f"FFmpeg: {info.path}\nVersion: {info.version}")
         else:
-            ff_label = QLabel("FFmpeg: NOT FOUND — put ffmpeg.exe in Screenme\\bin")
+            err = last_ffmpeg_probe_error()
+            if err:
+                ff_label = QLabel(f"FFmpeg found at: {err[0]}\nFailed to run: {err[1]}")
+            else:
+                ff_label = QLabel("FFmpeg: NOT FOUND — put ffmpeg.exe in Screenme\\bin")
             ff_label.setStyleSheet("color:#ff5252;")
         ff_label.setWordWrap(True)
         form.addRow(ff_label)
@@ -379,7 +383,11 @@ class SettingsDialog(QDialog):
             self._select_data(self.codec, self.settings.video_codec)
             self._reprobe_status_lbl.setText(f"Done: {', '.join(names)}")
         else:
-            self._reprobe_status_lbl.setText("FFmpeg not found")
+            err = last_ffmpeg_probe_error()
+            if err:
+                self._reprobe_status_lbl.setText(f"Failed ({err[0].name}): {err[1][:60]}")
+            else:
+                self._reprobe_status_lbl.setText("FFmpeg not found")
 
     def _on_reset_defaults(self) -> None:
         """Restore all settings to factory defaults."""
