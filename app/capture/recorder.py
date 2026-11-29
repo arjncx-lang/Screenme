@@ -158,7 +158,7 @@ class ScreenRecorder:
                 return
             self._begin_segment()
 
-    def stop(self) -> Path | None:
+    def stop(self, custom_name: str = "") -> Path | None:
         with self._lock:
             if self._state == RecorderState.COUNTDOWN:
                 self.cancel_countdown()
@@ -184,7 +184,7 @@ class ScreenRecorder:
             if self._proc is not None or self._audio is not None:
                 self._stop_capture_graceful()
 
-            final = self._finalize_output()
+            final = self._finalize_output(custom_name=custom_name)
             # Keep timer at zero for idle/ready state
             self._elapsed_offset = 0.0
             self._segment_started = 0.0
@@ -333,12 +333,6 @@ class ScreenRecorder:
                 tail = "\n".join(err_lines[-40:])
                 log.error("FFmpeg exited early code=%s\n%s", code, tail)
                 self._stop_timer_loop()
-                if self._audio:
-                    try:
-                        self._audio.stop(timeout=2)
-                    except Exception:
-                        pass
-                    self._audio = None
                 # Stop the audio capture thread so it doesn't keep running
                 # (consuming CPU and writing to the WAV) after FFmpeg has crashed.
                 if self._audio:
@@ -549,7 +543,7 @@ class ScreenRecorder:
         except Exception:
             pass
 
-    def _finalize_output(self) -> Path | None:
+    def _finalize_output(self, custom_name: str = "") -> Path | None:
         info = find_ffmpeg_info()
         if not info:
             return None
@@ -561,7 +555,15 @@ class ScreenRecorder:
             session.mkdir(parents=True, exist_ok=True)
 
         ext = ".mkv" if self.settings.container == "mkv" else ".mp4"
-        final = session / f"recording{ext}"
+        # Use user-provided name if given, otherwise fall back to "recording"
+        stem = self._safe_stem(custom_name) if custom_name else "recording"
+        final = session / f"{stem}{ext}"
+        # Avoid overwriting a file with the same name in the same session folder
+        if final.exists():
+            n = 1
+            while final.exists():
+                final = session / f"{stem}_{n}{ext}"
+                n += 1
         self._final_path = final
 
         muxed_parts: list[Path] = []
@@ -589,7 +591,9 @@ class ScreenRecorder:
             log.exception("Finalize failed: %s", exc)
             for seg in self._segments:
                 if seg.video_path.is_file() and seg.video_path.stat().st_size > 1024:
-                    fallback = session / "recording.mkv"
+                    # Use custom name even for the emergency fallback, clearly marked
+                    fallback_stem = (self._safe_stem(custom_name) if custom_name else "recording") + "_recovered"
+                    fallback = session / f"{fallback_stem}.mkv"
                     try:
                         self._remux_copy(info, seg.video_path, fallback)
                         final = fallback
@@ -609,6 +613,16 @@ class ScreenRecorder:
         if final.is_file() and final.stat().st_size > 0:
             return final
         return None
+
+    @staticmethod
+    def _safe_stem(name: str) -> str:
+        """Sanitize a user-supplied filename stem for use on Windows."""
+        import re as _re
+        # Remove characters illegal on Windows
+        stem = _re.sub(r'[\\/:*?"<>|]', "_", name).strip()
+        # Collapse repeated spaces/underscores; trim leading/trailing dots
+        stem = _re.sub(r"\s+", " ", stem).strip(". ")
+        return stem or "recording"
 
     def _write_session_info(self, session: Path, video: Path) -> None:
         try:

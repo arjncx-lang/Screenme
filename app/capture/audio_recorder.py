@@ -5,12 +5,22 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 import wave
 from pathlib import Path
 
 import numpy as np
 
 log = logging.getLogger("screenme.audio")
+
+# How long to wait before retrying after a device error (seconds)
+_HOTPLUG_RETRY_DELAY = 1.5
+# Max consecutive failures before giving up on a broken device until a new one appears
+_HOTPLUG_MAX_FAILURES = 10
+# How often to check if a better/default audio device was plugged in (seconds)
+_DEVICE_PROBE_INTERVAL = 2.0
+# Cooldown before re-trying an unopenable device while another stream is already active
+_UNOPENABLE_COOLDOWN = 30.0
 
 # Names that almost always mean onboard / laptop mics
 _BUILTIN_HINTS = (
@@ -124,7 +134,13 @@ def mic_priority_score(name: str, *, is_default: bool = False) -> int:
     return score
 
 
-def pick_preferred_microphone(sc, preferred_name: str = ""):
+def pick_preferred_microphone(
+    sc,
+    preferred_name: str = "",
+    *,
+    exclude_names: set[str] | None = None,
+    quiet: bool = False,
+):
     """
     Choose the mic to use for this recording session.
     - Explicit user choice in settings is honored when it still exists.
@@ -133,6 +149,8 @@ def pick_preferred_microphone(sc, preferred_name: str = ""):
     - If no external: use default / first available built-in.
     """
     mics = list(sc.all_microphones(include_loopback=False))
+    if exclude_names:
+        mics = [m for m in mics if m.name not in exclude_names]
     if not mics:
         return None
 
@@ -141,9 +159,11 @@ def pick_preferred_microphone(sc, preferred_name: str = ""):
     if preferred_name and preferred_name.lower() not in {"", "auto", "default"}:
         for m in mics:
             if preferred_name.lower() in m.name.lower() or m.name.lower() in preferred_name.lower():
-                log.info("Audio mic (user selected): %s", m.name)
+                if not quiet:
+                    log.info("Audio mic (user selected): %s", m.name)
                 return m
-        log.warning("Selected mic %r not found; auto-picking", preferred_name)
+        if not quiet:
+            log.warning("Selected mic %r not found; auto-picking", preferred_name)
 
     default = None
     try:
@@ -151,6 +171,8 @@ def pick_preferred_microphone(sc, preferred_name: str = ""):
     except Exception:
         default = None
     default_name = default.name if default is not None else ""
+    if exclude_names and default_name in exclude_names:
+        default = None
 
     external = [m for m in mics if is_external_mic(m.name)]
     if external:
@@ -163,19 +185,77 @@ def pick_preferred_microphone(sc, preferred_name: str = ""):
             reverse=True,
         )
         chosen = ranked[0]
-        log.info(
-            "Audio mic (external priority): %s  [ignored %d built-in]",
-            chosen.name,
-            len(mics) - len(external),
-        )
+        if not quiet:
+            log.info(
+                "Audio mic (external priority): %s  [ignored %d built-in]",
+                chosen.name,
+                len(mics) - len(external),
+            )
         return chosen
 
     # No external → default or first
     if default is not None:
-        log.info("Audio mic (default, no external found): %s", default.name)
+        if not quiet:
+            log.info("Audio mic (default, no external found): %s", default.name)
         return default
-    log.info("Audio mic (fallback): %s", mics[0].name)
+    if not quiet:
+        log.info("Audio mic (fallback): %s", mics[0].name)
     return mics[0]
+
+
+def pick_preferred_loopback(
+    sc,
+    preferred_name: str = "",
+    *,
+    exclude_names: set[str] | None = None,
+):
+    """
+    Choose the system loopback device to use:
+    - Explicit user choice in settings is honored when present.
+    - Otherwise: match Windows' current default speaker so switching to
+      headphones/Bluetooth routes system audio from the active output.
+    - Fallback: first available loopback device.
+    """
+    all_lb = [
+        m
+        for m in sc.all_microphones(include_loopback=True)
+        if getattr(m, "isloopback", False)
+    ]
+    loopbacks = all_lb or [
+        m
+        for m in sc.all_microphones(include_loopback=True)
+        if "loopback" in m.name.lower() or m.name.lower().startswith("speakers")
+    ]
+    if exclude_names:
+        loopbacks = [m for m in loopbacks if m.name not in exclude_names]
+
+    preferred_name = (preferred_name or "").strip()
+    if preferred_name and preferred_name.lower() not in {"", "auto", "default"}:
+        for m in loopbacks:
+            if preferred_name.lower() in m.name.lower() or m.name.lower() in preferred_name.lower():
+                return m
+
+    default_spk = None
+    try:
+        default_spk = sc.default_speaker()
+    except Exception:
+        default_spk = None
+
+    if default_spk is not None and (not exclude_names or default_spk.name not in exclude_names):
+        spk_low = default_spk.name.lower()
+        # Exact match first, then substring match against loopback devices
+        for m in loopbacks:
+            if m.name.lower() == spk_low:
+                return m
+        for m in loopbacks:
+            if spk_low in m.name.lower() or m.name.lower() in spk_low:
+                return m
+        try:
+            return sc.get_microphone(id=str(default_spk.name), include_loopback=True)
+        except Exception:
+            pass
+
+    return loopbacks[0] if loopbacks else None
 
 
 class DualAudioRecorder:
@@ -210,6 +290,13 @@ class DualAudioRecorder:
         self._error: str | None = None
         self._frames_written = 0
         self._active_mic_name: str = ""
+        self._active_sys_name: str = ""
+        self._mic_failures: int = 0
+        self._sys_failures: int = 0
+        self._failed_mic_name: str = ""
+        self._failed_sys_name: str = ""
+        self._mic_cooldown: dict[str, float] = {}
+        self._sys_cooldown: dict[str, float] = {}
 
     @property
     def error(self) -> str | None:
@@ -231,6 +318,9 @@ class DualAudioRecorder:
         self._error = None
         self._frames_written = 0
         self._active_mic_name = ""
+        self._active_sys_name = ""
+        self._mic_cooldown.clear()
+        self._sys_cooldown.clear()
         self._thread = threading.Thread(
             target=self._run, name="screenme-audio", daemon=True
         )
@@ -245,6 +335,116 @@ class DualAudioRecorder:
             return self._path
         return None
 
+    @staticmethod
+    def _exit_rec(rec) -> None:
+        if rec is not None:
+            try:
+                rec.__exit__(None, None, None)
+            except Exception:
+                pass
+
+    def _write_silence_to_sync(self, wf: wave.Wave_write, start_mono: float) -> None:
+        """Pad WAV with silence when a real outage/recovery gap (> ~85 ms) occurs."""
+        expected = int((time.monotonic() - start_mono) * self.sample_rate)
+        deficit = expected - self._frames_written
+        # Ignore small normal buffer jitter (< 4 blocks) to avoid micro-clicks
+        if deficit < self.block_frames * 4:
+            return
+        max_chunk = self.sample_rate  # 1s max allocation per write
+        while deficit > 0:
+            n = min(deficit, max_chunk)
+            wf.writeframes(np.zeros((n, 2), dtype=np.int16).tobytes())
+            self._frames_written += n
+            deficit -= n
+
+    @staticmethod
+    def _prune_cooldown(cooldown: dict[str, float], present: set[str], now: float) -> set[str]:
+        """Drop expired or unplugged entries and return active cooldown device names."""
+        expired = [n for n, until in cooldown.items() if n not in present or now >= until]
+        for n in expired:
+            cooldown.pop(n, None)
+        return set(cooldown.keys())
+
+    def _maybe_switch_mic(self, sc, current_rec):
+        """Switch to a newly preferred mic (e.g. headphones plugged in) without dropping audio."""
+        if self.mode not in ("mic", "both"):
+            return current_rec
+        now = time.monotonic()
+        present = {m.name for m in sc.all_microphones(include_loopback=False)}
+        excluded = self._prune_cooldown(self._mic_cooldown, present, now)
+        if self._mic_failures > _HOTPLUG_MAX_FAILURES and self._failed_mic_name:
+            excluded.add(self._failed_mic_name)
+
+        preferred = pick_preferred_microphone(
+            sc, self.mic_name, exclude_names=excluded, quiet=True
+        )
+        if preferred is None:
+            return current_rec
+        if current_rec is not None and preferred.name == self._active_mic_name:
+            return current_rec
+
+        # When hot-switching from an already-working mic, only switch if the
+        # preferred mic itself opens cleanly (never fall back onto current_rec).
+        new_rec = self._open_mic(
+            sc,
+            preferred=preferred,
+            allow_fallback=(current_rec is None),
+        )
+        if new_rec is None:
+            if current_rec is not None:
+                self._mic_cooldown[preferred.name] = now + _UNOPENABLE_COOLDOWN
+            return current_rec
+        if current_rec is not None:
+            log.info("Mic hot-plug switched → %s", self._active_mic_name)
+            self._exit_rec(current_rec)
+        else:
+            log.info("Mic reconnected → %s", self._active_mic_name)
+        self._mic_failures = 0
+        self._failed_mic_name = ""
+        return new_rec
+
+    def _maybe_switch_loopback(self, sc, current_rec):
+        """Switch to the active default speaker loopback if it changed."""
+        if self.mode not in ("system", "both"):
+            return current_rec
+        now = time.monotonic()
+        present = {
+            m.name
+            for m in sc.all_microphones(include_loopback=True)
+            if getattr(m, "isloopback", False)
+            or "loopback" in m.name.lower()
+            or m.name.lower().startswith("speakers")
+        }
+        excluded = self._prune_cooldown(self._sys_cooldown, present, now)
+        if self._sys_failures > _HOTPLUG_MAX_FAILURES and self._failed_sys_name:
+            excluded.add(self._failed_sys_name)
+
+        preferred = pick_preferred_loopback(
+            sc, self.system_name, exclude_names=excluded
+        )
+        if preferred is None:
+            return current_rec
+        if current_rec is not None and preferred.name == self._active_sys_name:
+            return current_rec
+
+        new_rec = self._open_loopback(
+            sc,
+            preferred=preferred,
+            allow_fallback=(current_rec is None),
+        )
+        if new_rec is None:
+            if current_rec is not None:
+                self._sys_cooldown[preferred.name] = now + _UNOPENABLE_COOLDOWN
+            return current_rec
+        if current_rec is not None:
+            log.info("System loopback hot-plug switched → %s", self._active_sys_name)
+            self._exit_rec(current_rec)
+        else:
+            log.info("System loopback reconnected → %s", self._active_sys_name)
+        self._sys_failures = 0
+        self._failed_sys_name = ""
+        return new_rec
+
     def _run(self) -> None:
         try:
             import soundcard as sc
@@ -253,82 +453,184 @@ class DualAudioRecorder:
             log.error(self._error)
             return
 
+        self._mic_failures = 0
+        self._sys_failures = 0
+        self._failed_mic_name = ""
+        self._failed_sys_name = ""
+        self._mic_cooldown.clear()
+        self._sys_cooldown.clear()
+
         mic_rec = None
         sys_rec = None
+
+        if self.mode in ("mic", "both"):
+            mic_rec = self._open_mic(sc)
+        if self.mode in ("system", "both"):
+            sys_rec = self._open_loopback(sc)
+
+        if mic_rec is None and sys_rec is None:
+            self._error = "No audio devices available for selected mode"
+            log.error(self._error)
+            return
+
+        assert self._path is not None
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+
         try:
-            if self.mode in ("mic", "both"):
-                mic_rec = self._open_mic(sc)
-            if self.mode in ("system", "both"):
-                sys_rec = self._open_loopback(sc)
-
-            if mic_rec is None and sys_rec is None:
-                self._error = "No audio devices available for selected mode"
-                log.error(self._error)
-                return
-
-            assert self._path is not None
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-
             with wave.open(str(self._path), "wb") as wf:
                 wf.setnchannels(2)
                 wf.setsampwidth(2)
                 wf.setframerate(self.sample_rate)
 
-                with self._maybe(mic_rec), self._maybe(sys_rec):
-                    while not self._stop.is_set():
-                        chunks = []
-                        if mic_rec is not None:
-                            try:
-                                data = mic_rec.record(numframes=self.block_frames)
-                                chunks.append(
-                                    self._to_stereo(data) * self.mic_volume
-                                )
-                            except Exception as exc:
-                                log.warning("mic read: %s", exc)
-                        if sys_rec is not None:
-                            try:
-                                data = sys_rec.record(numframes=self.block_frames)
-                                chunks.append(
-                                    self._to_stereo(data) * self.system_volume
-                                )
-                            except Exception as exc:
-                                log.warning("system read: %s", exc)
+                start_mono = time.monotonic()
+                last_probe = start_mono
+                mic_retry_at = 0.0
+                sys_retry_at = 0.0
 
-                        if not chunks:
-                            continue
-                        # Align all chunks to the shortest block to prevent
-                        # A/V drift caused by variable device buffer sizes.
-                        n = min(len(c) for c in chunks)
-                        mixed = chunks[0][:n].copy()  # copy() avoids mutating source array
-                        for c in chunks[1:]:
-                            mixed += c[:n]  # in-place sum; each source already volume-scaled
-                        # Hard-clip the combined signal so int16 never wraps
-                        mixed = np.clip(mixed, -1.0, 1.0)
-                        pcm = (mixed * 32767.0).astype(np.int16)
-                        wf.writeframes(pcm.tobytes())
-                        self._frames_written += len(pcm)
+                while not self._stop.is_set():
+                    now = time.monotonic()
+                    if now - last_probe >= _DEVICE_PROBE_INTERVAL:
+                        last_probe = now
+                        try:
+                            mic_rec = self._maybe_switch_mic(sc, mic_rec)
+                            sys_rec = self._maybe_switch_loopback(sc, sys_rec)
+                        except Exception as exc:
+                            log.debug("Periodic audio device probe failed: %s", exc)
+
+                    # Non-blocking per-source retry when the other source is running
+                    if (
+                        mic_rec is None
+                        and self.mode in ("mic", "both")
+                        and self._mic_failures <= _HOTPLUG_MAX_FAILURES
+                        and now >= mic_retry_at
+                    ):
+                        mic_rec = self._open_mic(sc)
+                        if mic_rec is not None:
+                            log.info("Mic hot-plug: recovered → %s", self._active_mic_name)
+                        else:
+                            mic_retry_at = now + _HOTPLUG_RETRY_DELAY
+
+                    if (
+                        sys_rec is None
+                        and self.mode in ("system", "both")
+                        and self._sys_failures <= _HOTPLUG_MAX_FAILURES
+                        and now >= sys_retry_at
+                    ):
+                        sys_rec = self._open_loopback(sc)
+                        if sys_rec is not None:
+                            log.info("System loopback hot-plug: recovered → %s", self._active_sys_name)
+                        else:
+                            sys_retry_at = now + _HOTPLUG_RETRY_DELAY
+
+                    chunks = []
+
+                    # ── mic source ──────────────────────────────
+                    if mic_rec is not None:
+                        try:
+                            data = mic_rec.record(numframes=self.block_frames)
+                            chunks.append(self._to_stereo(data) * self.mic_volume)
+                            self._mic_failures = 0
+                            self._failed_mic_name = ""
+                        except Exception as exc:
+                            self._mic_failures += 1
+                            self._failed_mic_name = self._active_mic_name
+                            log.warning(
+                                "mic read error #%d: %s", self._mic_failures, exc
+                            )
+                            self._exit_rec(mic_rec)
+                            mic_rec = None
+                            self._active_mic_name = ""
+                            mic_retry_at = time.monotonic() + _HOTPLUG_RETRY_DELAY
+                            if self._mic_failures > _HOTPLUG_MAX_FAILURES:
+                                log.warning(
+                                    "Mic %r gave %d consecutive errors; waiting for a different device",
+                                    self._failed_mic_name,
+                                    self._mic_failures,
+                                )
+
+                    # ── system loopback source ───────────────────
+                    if sys_rec is not None:
+                        try:
+                            data = sys_rec.record(numframes=self.block_frames)
+                            chunks.append(
+                                self._to_stereo(data) * self.system_volume
+                            )
+                            self._sys_failures = 0
+                            self._failed_sys_name = ""
+                        except Exception as exc:
+                            self._sys_failures += 1
+                            self._failed_sys_name = self._active_sys_name
+                            log.warning(
+                                "system read error #%d: %s", self._sys_failures, exc
+                            )
+                            self._exit_rec(sys_rec)
+                            sys_rec = None
+                            self._active_sys_name = ""
+                            sys_retry_at = time.monotonic() + _HOTPLUG_RETRY_DELAY
+                            if self._sys_failures > _HOTPLUG_MAX_FAILURES:
+                                log.warning(
+                                    "Loopback %r gave %d consecutive errors; waiting for a different device",
+                                    self._failed_sys_name,
+                                    self._sys_failures,
+                                )
+
+                    # ── full outage: sleep briefly, pad silence, and re-probe ──
+                    if mic_rec is None and sys_rec is None:
+                        if self._stop.wait(timeout=_HOTPLUG_RETRY_DELAY):
+                            break
+                        self._write_silence_to_sync(wf, start_mono)
+                        mic_rec = self._maybe_switch_mic(sc, None)
+                        sys_rec = self._maybe_switch_loopback(sc, None)
+                        last_probe = time.monotonic()
+                        mic_retry_at = last_probe + _HOTPLUG_RETRY_DELAY
+                        sys_retry_at = last_probe + _HOTPLUG_RETRY_DELAY
+                        continue
+
+                    if not chunks:
+                        self._write_silence_to_sync(wf, start_mono)
+                        continue
+
+                    # Keep WAV timeline aligned if a recovery pause just happened
+                    self._write_silence_to_sync(wf, start_mono)
+
+                    # Align all chunks to the shortest block to prevent
+                    # A/V drift caused by variable device buffer sizes.
+                    n = min(len(c) for c in chunks)
+                    mixed = chunks[0][:n].copy()
+                    for c in chunks[1:]:
+                        mixed += c[:n]
+                    mixed = np.clip(mixed, -1.0, 1.0)
+                    pcm = (mixed * 32767.0).astype(np.int16)
+                    wf.writeframes(pcm.tobytes())
+                    self._frames_written += len(pcm)
         except Exception as exc:
             self._error = str(exc)
             log.exception("Audio capture failed")
+        finally:
+            self._exit_rec(mic_rec)
+            self._exit_rec(sys_rec)
 
-
-    def _open_mic(self, sc):
-        chosen = pick_preferred_microphone(sc, self.mic_name)
+    def _open_mic(self, sc, preferred=None, allow_fallback: bool = True):
+        chosen = preferred or pick_preferred_microphone(sc, self.mic_name)
         if chosen is None:
             log.warning("No microphones found")
             return None
 
-        # Build a candidate list: preferred mic first, then others as fallback
-        all_mics = list(sc.all_microphones(include_loopback=False))
-        candidates = [chosen] + [m for m in all_mics if m.name != chosen.name]
+        if allow_fallback:
+            all_mics = list(sc.all_microphones(include_loopback=False))
+            candidates = [chosen] + [m for m in all_mics if m.name != chosen.name]
+        else:
+            candidates = [chosen]
 
         for mic in candidates:
             # Try stereo first; some devices report a non-extensible PCM format
             # that soundcard rejects with an AssertionError on channels=2.
             # Mono usually works in that case.
             for ch in (2, 1):
+                rec = None
                 try:
                     rec = mic.recorder(samplerate=self.sample_rate, channels=ch)
+                    rec.__enter__()
                     self._active_mic_name = mic.name
                     log.info(
                         "Using microphone: %s (%s, %s)",
@@ -338,6 +640,7 @@ class DualAudioRecorder:
                     )
                     return rec
                 except AssertionError:
+                    self._exit_rec(rec)
                     # soundcard format assertion: device uses non-extensible PCM
                     log.warning(
                         "Mic %r rejected channels=%d (non-extensible PCM format); %s",
@@ -346,45 +649,57 @@ class DualAudioRecorder:
                         "retrying mono" if ch == 2 else "trying next mic",
                     )
                 except Exception as exc:
+                    self._exit_rec(rec)
+                    self._mic_cooldown[mic.name] = time.monotonic() + _UNOPENABLE_COOLDOWN
                     log.warning("Mic %r open failed (ch=%d): %s", mic.name, ch, exc)
                     break  # Non-assertion error — don't retry different channels
+            else:
+                self._mic_cooldown[mic.name] = time.monotonic() + _UNOPENABLE_COOLDOWN
 
-        log.warning("All microphones failed to open; recording without mic audio")
+        if allow_fallback:
+            log.warning("All microphones failed to open; recording without mic audio")
         return None
 
-
-    def _open_loopback(self, sc):
-        all_lb = [
-            m
-            for m in sc.all_microphones(include_loopback=True)
-            if getattr(m, "isloopback", False)
-        ]
-        loopbacks = all_lb or [
-            m
-            for m in sc.all_microphones(include_loopback=True)
-            if "loopback" in m.name.lower() or m.name.lower().startswith("speakers")
-        ]
-
-        if not loopbacks:
-            try:
-                spk = sc.default_speaker()
-                mic = sc.get_microphone(id=str(spk.name), include_loopback=True)
-                log.info("Audio system (loopback via speaker): %s", spk.name)
-                return mic.recorder(samplerate=self.sample_rate, channels=2)
-            except Exception as exc:
-                log.warning("Loopback open failed: %s", exc)
-                return None
-
-        chosen = None
-        if self.system_name and self.system_name.lower() != "auto":
-            for m in loopbacks:
-                if self.system_name.lower() in m.name.lower():
-                    chosen = m
-                    break
+    def _open_loopback(self, sc, preferred=None, allow_fallback: bool = True):
+        chosen = preferred or pick_preferred_loopback(sc, self.system_name)
         if chosen is None:
-            chosen = loopbacks[0]
-        log.info("Audio system loopback: %s", chosen.name)
-        return chosen.recorder(samplerate=self.sample_rate, channels=2)
+            log.warning("No system loopback devices found")
+            return None
+
+        candidates = [chosen]
+        if allow_fallback:
+            all_lb = [
+                m
+                for m in sc.all_microphones(include_loopback=True)
+                if getattr(m, "isloopback", False) and m.name != chosen.name
+            ]
+            candidates.extend(all_lb)
+
+        for lb in candidates:
+            for ch in (2, 1):
+                rec = None
+                try:
+                    rec = lb.recorder(samplerate=self.sample_rate, channels=ch)
+                    rec.__enter__()
+                    self._active_sys_name = lb.name
+                    log.info("Audio system loopback: %s (ch=%d)", lb.name, ch)
+                    return rec
+                except AssertionError:
+                    self._exit_rec(rec)
+                    log.warning(
+                        "Loopback %r rejected channels=%d; %s",
+                        lb.name,
+                        ch,
+                        "retrying mono" if ch == 2 else "trying next loopback",
+                    )
+                except Exception as exc:
+                    self._exit_rec(rec)
+                    self._sys_cooldown[lb.name] = time.monotonic() + _UNOPENABLE_COOLDOWN
+                    log.warning("Loopback %r open failed (ch=%d): %s", lb.name, ch, exc)
+                    break
+            else:
+                self._sys_cooldown[lb.name] = time.monotonic() + _UNOPENABLE_COOLDOWN
+        return None
 
     @staticmethod
     def _to_stereo(data: np.ndarray) -> np.ndarray:
@@ -397,16 +712,4 @@ class DualAudioRecorder:
             arr = arr[:, :2]
         return arr
 
-    class _maybe:
-        def __init__(self, ctx):
-            self.ctx = ctx
 
-        def __enter__(self):
-            if self.ctx is not None:
-                return self.ctx.__enter__()
-            return None
-
-        def __exit__(self, *args):
-            if self.ctx is not None:
-                return self.ctx.__exit__(*args)
-            return False

@@ -28,6 +28,10 @@ def config_file() -> Path:
     return config_dir() / "settings.json"
 
 
+def lock_file() -> Path:
+    return config_dir() / "screenme.lock"
+
+
 def log_file() -> Path:
     return config_dir() / "screenme.log"
 

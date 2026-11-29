@@ -12,6 +12,7 @@ from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QMouseEvent
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMenu,
     QMessageBox,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
 from app.capture.recorder import RecorderState, RecorderStatus, ScreenRecorder
 from app.capture.screenshot import capture_screenshot, default_screenshot_path
 from app.core.ffmpeg_finder import find_ffmpeg_info
+from app.core.paths import bin_dir
 from app.core.settings import Settings
 from app.ui.settings_dialog import SettingsDialog
 from app.ui.styles import OVERLAY_STYLE
@@ -60,6 +62,7 @@ class ControlOverlay(QWidget):
         self._excluded = False
         self._tray: QSystemTrayIcon | None = None
         self._finalizing = False  # True while recorder.stop() runs in background
+        self._prompting_save = False  # True while Save Recording dialog is open
 
         self.setObjectName("OverlayRoot")
         self.setWindowTitle("Screenme")
@@ -270,6 +273,8 @@ class ControlOverlay(QWidget):
 
     @Slot()
     def start_record(self) -> None:
+        if self._finalizing or self._prompting_save:
+            return
         info = find_ffmpeg_info()
         if not info:
             QMessageBox.critical(
@@ -277,7 +282,7 @@ class ControlOverlay(QWidget):
                 "FFmpeg required",
                 "FFmpeg was not found.\n\n"
                 "Place ffmpeg.exe in:\n"
-                f"  {Path(__file__).resolve().parents[2] / 'bin'}\n\n"
+                f"  {bin_dir()}\n\n"
                 "Or install FFmpeg system-wide and restart Screenme.",
             )
             return
@@ -289,16 +294,85 @@ class ControlOverlay(QWidget):
             log.exception("start failed")
             QMessageBox.critical(self, "Cannot start", str(exc))
 
+    def _default_recording_name(self) -> str:
+        from datetime import datetime
+
+        now = datetime.now()
+        pattern = (self.settings.filename_pattern or "").strip()
+        if pattern:
+            try:
+                name = now.strftime(pattern).strip()
+                if name:
+                    return name
+            except Exception:
+                pass
+        return now.strftime("recording_%Y-%m-%d_%H-%M-%S")
+
+    @staticmethod
+    def _strip_video_ext(name: str) -> str:
+        for ext in (".mp4", ".mkv", ".mov", ".avi"):
+            if name.lower().endswith(ext):
+                return name[: -len(ext)]
+        return name
+
+    def _prompt_save_filename(self) -> tuple[str, bool]:
+        """Ask the user for an output filename using a capture-excluded dialog."""
+        default_name = self._default_recording_name()
+        parent = self if self.isVisible() else None
+        dlg = QInputDialog(parent)
+        dlg.setWindowTitle("Save Recording")
+        dlg.setLabelText("File name (without extension):")
+        dlg.setTextValue(default_name)
+        if self.settings.always_on_top:
+            dlg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+
+        # Show first so a native HWND exists, then exclude from screen capture
+        dlg.show()
+        if self.settings.exclude_overlay_from_capture:
+            hwnd = get_qt_hwnd(dlg)
+            if hwnd:
+                exclude_window_from_capture(hwnd, True)
+        dlg.raise_()
+        dlg.activateWindow()
+
+        ok = dlg.exec() == QInputDialog.DialogCode.Accepted
+        raw = dlg.textValue() if ok else ""
+        name = self._strip_video_ext((raw or "").strip() or default_name)
+        return (name or default_name), ok
+
     @Slot()
     def stop_record(self) -> None:
         """Stop the active recording without blocking the UI.
 
-        recorder.stop() can take up to 23 seconds (FFmpeg drain + audio join +
-        muxing).  We run it in a daemon thread; the recorder's status callback
-        signals back to _apply_status on the main thread when done.
+        1. If still in countdown, cancel countdown immediately (no save prompt).
+        2. Ask the user for a filename (on the main thread, before stopping).
+        3. If the user cancels the dialog, keep recording.
+        4. Otherwise hand the name to recorder.stop() running in a daemon thread.
         """
-        if self._finalizing:
-            return  # Already stopping — ignore double-click / hotkey race
+        if self._finalizing or self._prompting_save:
+            return  # Already stopping or prompting — ignore double-click / hotkey race
+
+        st = self.recorder.state
+        if st == RecorderState.COUNTDOWN:
+            self.recorder.cancel_countdown()
+            self._reset_timer_ui()
+            return
+        if st not in (RecorderState.RECORDING, RecorderState.PAUSED):
+            return
+
+        # ── ask for the output filename ──────────────────────────────────────
+        self._prompting_save = True
+        try:
+            name, ok = self._prompt_save_filename()
+        finally:
+            self._prompting_save = False
+        if not ok:
+            # User pressed Cancel → keep recording
+            return
+        # Re-check state in case recording errored/ended while the dialog was open
+        if self.recorder.state not in (RecorderState.RECORDING, RecorderState.PAUSED):
+            return
+
         self._finalizing = True
         self._reset_timer_ui()
         self.meta.setText("Finalizing…")
@@ -310,7 +384,7 @@ class ControlOverlay(QWidget):
 
         def _worker() -> None:
             try:
-                self.recorder.stop()
+                self.recorder.stop(custom_name=name)
             except Exception as exc:
                 log.exception("stop worker failed")
                 # Manufacture an ERROR status so _apply_status can recover the UI
@@ -334,6 +408,8 @@ class ControlOverlay(QWidget):
 
     @Slot()
     def abort_record(self) -> None:
+        if self._finalizing or self._prompting_save:
+            return
         self.recorder.force_abort()
         self._reset_timer_ui()
         self.meta.setText("Aborted")
@@ -580,6 +656,11 @@ class ControlOverlay(QWidget):
             self.recorder.settings = self.settings
             self._apply_exclude()
             self._refresh_ffmpeg_badge()
+            # Persist immediately so changes survive a crash before next manual save
+            try:
+                self.settings.save()
+            except Exception as exc:
+                log.warning("Settings auto-save failed: %s", exc)
 
     @Slot()
     def open_output_folder(self) -> None:
@@ -599,7 +680,16 @@ class ControlOverlay(QWidget):
             )
 
     def _quit_app(self) -> None:
-        if self.recorder.is_active():
+        if self._finalizing or self.recorder.state == RecorderState.STOPPING:
+            QMessageBox.information(
+                self,
+                "Finalizing",
+                "Still saving the current recording — please wait a moment.",
+            )
+            return
+        if self.recorder.state == RecorderState.COUNTDOWN:
+            self.recorder.cancel_countdown()
+        elif self.recorder.is_active():
             ans = QMessageBox.question(
                 self,
                 "Quit Screenme",
@@ -611,11 +701,9 @@ class ControlOverlay(QWidget):
             if ans == QMessageBox.StandardButton.Cancel:
                 return
             if ans == QMessageBox.StandardButton.Yes:
-                # Call recorder.stop() directly (synchronous) so the file is
-                # fully written before the process exits.  The brief freeze on
-                # quit is acceptable; async stop would race with app.quit().
+                name, _ok = self._prompt_save_filename()
                 try:
-                    self.recorder.stop()
+                    self.recorder.stop(custom_name=name)
                 except Exception:
                     pass
             else:

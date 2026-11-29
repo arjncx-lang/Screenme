@@ -8,31 +8,28 @@ Everything runs **on your PC** - no cloud upload.
 
 - Transparent floating controls excluded from capture (`WDA_EXCLUDEFROMCAPTURE`)
 - HD screen capture via FFmpeg (`gdigrab`) + x264 / GPU encoders when available
-- Microphone + system audio (WASAPI loopback); **auto-prefers external mic** when connected
-- Each recording → folder `YYYY-MM-DD_HH-MM-SS_to_HH-MM-SS\` with `recording.mp4`
+- Microphone + system audio (WASAPI loopback); **auto-prefers external mic** and **recovers seamlessly on headphone plug/unplug** while keeping A/V in sync
+- Prompts for a custom output filename when saving; each recording → folder `YYYY-MM-DD_HH-MM-SS_to_HH-MM-SS\`
 - Screenshots while recording → `step_1.png`, `step_2.png`, … (rapid multi-shot, non-blocking)
 - Idle screenshots → `%USERPROFILE%\Pictures\Screenme\` (outside video output folder)
 - Timer resets to `00:00` on Stop
-- Pause / resume, countdown, region select, global hotkeys, tray
+- Pause / resume, countdown, region select, global hotkeys, tray, single-instance guard
 
-## Requirements
+## Quick start (standalone zip from Releases — no install needed)
+
+1. Download **Screenme-standalone-*-win64.zip** from [Releases](../../releases)
+2. Unzip anywhere (e.g. `C:\Tools\Screenme`)
+3. Double-click **`Screenme.exe`** (Python and FFmpeg are already bundled!)
+
+Recordings: `%USERPROFILE%\Videos\Screenme\`
+
+## From source (developers)
 
 | Item | Notes |
 |------|--------|
 | **Windows** | 10 or 11 |
 | **Python** | 3.10+ on PATH |
-| **FFmpeg** | `bin\ffmpeg.exe` (included in Release zip) |
-
-## Quick start (portable zip from Releases)
-
-1. Download **Screenme-portable-*.zip** from [Releases](../../releases)
-2. Unzip anywhere (e.g. `C:\Tools\Screenme`)
-3. Double-click **`setup.bat`** once (creates `.venv` and installs packages)
-4. Double-click **`run_screenme.bat`**
-
-Recordings: `%USERPROFILE%\Videos\Screenme\`
-
-## From source (developers)
+| **FFmpeg** | `bin\ffmpeg.exe` (`python tools\download_ffmpeg.py`) |
 
 ```bat
 git clone https://github.com/arjncx-lang/Screenme.git

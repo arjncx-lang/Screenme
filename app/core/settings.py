@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -79,7 +81,23 @@ class Settings:
     def save(self, path: Path | None = None) -> None:
         path = path or config_file()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+        # Write atomically: temp file → os.replace() so a crash mid-write
+        # never leaves a half-written / corrupt settings.json.
+        payload = json.dumps(self.to_dict(), indent=2)
+        fd, tmp_path = tempfile.mkstemp(
+            dir=str(path.parent), prefix=".settings_tmp_", suffix=".json"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_path, str(path))
+        except Exception:
+            # Clean up the orphaned temp file on failure
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
         log.info("Settings saved to %s", path)
 
     @classmethod

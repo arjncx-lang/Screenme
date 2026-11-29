@@ -1,6 +1,6 @@
 [project]
 name = "screenme"
-version = "1.0.0"
+version = "1.2.0"
 description = "Stable Windows screen recorder with transparent overlay, dual audio, and HD capture"
 requires-python = ">=3.10"
 dependencies = [
