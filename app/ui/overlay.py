@@ -56,6 +56,7 @@ class ControlOverlay(QWidget):
     # error text ("" = success) from background start / pause-resume workers
     start_finished = Signal(str)
     pause_finished = Signal(str)
+    ffmpeg_probed = Signal(object, bool)  # (FFmpegInfo | None, warn_if_missing)
 
     def __init__(self, settings: Settings):
         super().__init__()
@@ -64,6 +65,7 @@ class ControlOverlay(QWidget):
         self.screenshot_done.connect(self._on_screenshot_done)
         self.start_finished.connect(self._on_start_finished)
         self.pause_finished.connect(self._on_pause_finished)
+        self.ffmpeg_probed.connect(self._on_ffmpeg_probed)
         self.recorder = ScreenRecorder(settings, on_status=self._on_recorder_status)
         self._drag_pos: QPoint | None = None
         self._excluded = False
@@ -94,7 +96,11 @@ class ControlOverlay(QWidget):
         QApplication.instance().processEvents()
         self._apply_exclude()
 
-        self._refresh_ffmpeg_badge()
+        # Probe FFmpeg in background so the overlay appears immediately
+        self.meta.setText("Checking FFmpeg…")
+        self.btn_record.setEnabled(False)
+        self.btn_shot.setEnabled(False)
+        self._probe_ffmpeg_async(warn_if_missing=True)
 
     def _fixed_btn(self, btn: QPushButton, w: int, h: int = 30) -> QPushButton:
         btn.setMinimumSize(w, h)
@@ -247,16 +253,39 @@ class ControlOverlay(QWidget):
         if hwnd:
             self._excluded = exclude_window_from_capture(hwnd, True)
 
-    def _refresh_ffmpeg_badge(self) -> None:
-        info = find_ffmpeg_info()
+    def _probe_ffmpeg_async(self, *, warn_if_missing: bool = False) -> None:
+        def _worker() -> None:
+            info = find_ffmpeg_info()
+            self.ffmpeg_probed.emit(info, warn_if_missing)
+
+        threading.Thread(target=_worker, daemon=True, name="screenme-ffprobe").start()
+
+    @Slot(object, bool)
+    def _on_ffmpeg_probed(self, info: object, warn_if_missing: bool) -> None:
+        self._apply_ffmpeg_badge(info)
+        if not info and warn_if_missing:
+            QMessageBox.warning(
+                self,
+                "FFmpeg not found",
+                "Screenme needs FFmpeg to record.\n\n"
+                f"Copy ffmpeg.exe into:\n{bin_dir()}\n\n"
+                "Download: https://www.gyan.dev/ffmpeg/builds/\n"
+                "(essentials build is enough)",
+            )
+
+    def _apply_ffmpeg_badge(self, info: object) -> None:
         if not info:
             self.meta.setText("FFmpeg missing — see Settings → Advanced")
             self.btn_record.setEnabled(False)
             self.btn_shot.setEnabled(False)
         else:
-            self.meta.setText("Ready")
-            self.btn_record.setEnabled(True)
+            if not (self.recorder.is_active() or self._starting or self._finalizing):
+                self.meta.setText("Ready")
+                self.btn_record.setEnabled(True)
             self.btn_shot.setEnabled(True)
+
+    def _refresh_ffmpeg_badge(self) -> None:
+        self._apply_ffmpeg_badge(find_ffmpeg_info())
 
     def _reset_timer_ui(self) -> None:
         """Show 00:00 immediately — recording finished / ready for next."""

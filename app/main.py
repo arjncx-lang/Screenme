@@ -190,20 +190,6 @@ def main() -> int:
 
         app.aboutToQuit.connect(_cleanup)
 
-        # First-run FFmpeg notice
-        from app.core.ffmpeg_finder import find_ffmpeg_info
-        from app.core.paths import bin_dir
-
-        if find_ffmpeg_info() is None:
-            QMessageBox.warning(
-                overlay,
-                "FFmpeg not found",
-                "Screenme needs FFmpeg to record.\n\n"
-                f"Copy ffmpeg.exe into:\n{bin_dir()}\n\n"
-                "Download: https://www.gyan.dev/ffmpeg/builds/\n"
-                "(essentials build is enough)",
-            )
-
         code = app.exec()
         log.info("Screenme exit code %s", code)
         return int(code)

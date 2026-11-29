@@ -8,8 +8,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 
 from app.core.paths import bin_dir
@@ -63,6 +63,11 @@ def _candidate_paths() -> list[Path]:
     return candidates
 
 
+_CACHE_LOCK = threading.Lock()
+_CACHED_INFO: FFmpegInfo | None = None
+_HAS_CACHED_INFO = False
+
+
 def find_ffmpeg(force_refresh: bool = False) -> Path | None:
     if force_refresh:
         find_ffmpeg_info.cache_clear()
@@ -70,21 +75,38 @@ def find_ffmpeg(force_refresh: bool = False) -> Path | None:
     return info.path if info and info.ok else None
 
 
-@lru_cache(maxsize=1)
+def _clear_mem_cache() -> None:
+    global _CACHED_INFO, _HAS_CACHED_INFO
+    with _CACHE_LOCK:
+        _CACHED_INFO = None
+        _HAS_CACHED_INFO = False
+
+
 def find_ffmpeg_info() -> FFmpegInfo | None:
-    for path in _candidate_paths():
-        try:
-            if not path.is_file():
-                continue
-            info = _probe(path)
-            if info:
-                log.info("Using FFmpeg: %s (%s)", path, info.version)
-                log.info("Working video encoders: %s", info.working_encoders)
-                return info
-        except Exception as exc:
-            log.debug("Probe failed for %s: %s", path, exc)
-    log.error("FFmpeg not found. Place ffmpeg.exe in %s or install system-wide.", bin_dir())
-    return None
+    global _CACHED_INFO, _HAS_CACHED_INFO
+    with _CACHE_LOCK:
+        if _HAS_CACHED_INFO:
+            return _CACHED_INFO
+        for path in _candidate_paths():
+            try:
+                if not path.is_file():
+                    continue
+                info = _probe(path)
+                if info:
+                    log.info("Using FFmpeg: %s (%s)", path, info.version)
+                    log.info("Working video encoders: %s", info.working_encoders)
+                    _CACHED_INFO = info
+                    _HAS_CACHED_INFO = True
+                    return info
+            except Exception as exc:
+                log.debug("Probe failed for %s: %s", path, exc)
+        log.error("FFmpeg not found. Place ffmpeg.exe in %s or install system-wide.", bin_dir())
+        _CACHED_INFO = None
+        _HAS_CACHED_INFO = True
+        return None
+
+
+find_ffmpeg_info.cache_clear = _clear_mem_cache  # type: ignore[attr-defined]
 
 
 def _run(ffmpeg: Path, args: list[str], timeout: float = 25.0) -> tuple[int, str]:
@@ -111,6 +133,41 @@ def _encoder_cache_path() -> Path:
     return config_dir() / "encoder_cache.json"
 
 
+def _load_full_cache(path: Path, cpu_vendor: str) -> FFmpegInfo | None:
+    """Return full cached FFmpegInfo when binary stat + CPU vendor match (0 subprocesses)."""
+    import json
+
+    try:
+        p = _encoder_cache_path()
+        if not p.exists():
+            return None
+        data = json.loads(p.read_text(encoding="utf-8"))
+        st = path.stat()
+        resolved = str(path.resolve())
+        if (
+            data.get("path") == resolved
+            and data.get("size") == st.st_size
+            and data.get("mtime_ns") == st.st_mtime_ns
+            and data.get("cpu_vendor") == cpu_vendor
+            and data.get("version")
+            and isinstance(data.get("working_encoders"), list)
+            and data["working_encoders"]
+        ):
+            log.info("FFmpeg full cache hit (%s): %s", data.get("key"), data["working_encoders"])
+            return FFmpegInfo(
+                path=path,
+                version=str(data["version"]),
+                working_encoders=list(data["working_encoders"]),
+                has_gdigrab=bool(data.get("has_gdigrab", False)),
+                has_dshow=bool(data.get("has_dshow", False)),
+                has_wasapi=bool(data.get("has_wasapi", False)),
+                has_ddagrab=bool(data.get("has_ddagrab", False)),
+            )
+    except Exception as exc:
+        log.debug("Full FFmpeg cache load failed: %s", exc)
+    return None
+
+
 def _load_encoder_cache(ffmpeg_version: str, cpu_vendor: str) -> list[str] | None:
     """Return cached working-encoder list if cache key matches, else None."""
     import json
@@ -130,17 +187,32 @@ def _load_encoder_cache(ffmpeg_version: str, cpu_vendor: str) -> list[str] | Non
     return None
 
 
-def _save_encoder_cache(ffmpeg_version: str, cpu_vendor: str, working: list[str]) -> None:
-    """Persist working encoder list so the next launch skips the slow probe."""
+def _save_encoder_cache(
+    path: Path,
+    info: FFmpegInfo,
+    cpu_vendor: str,
+) -> None:
+    """Persist full FFmpeg info + working encoders so repeat launches spawn 0 subprocesses."""
     import json
     try:
         p = _encoder_cache_path()
-        key = f"{ffmpeg_version}_{cpu_vendor}"
-        p.write_text(
-            json.dumps({"key": key, "working_encoders": working}, indent=2),
-            encoding="utf-8",
-        )
-        log.info("Encoder cache saved (%s): %s", key, working)
+        st = path.stat()
+        key = f"{info.version}_{cpu_vendor}"
+        payload = {
+            "key": key,
+            "path": str(path.resolve()),
+            "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "cpu_vendor": cpu_vendor,
+            "version": info.version,
+            "has_gdigrab": info.has_gdigrab,
+            "has_dshow": info.has_dshow,
+            "has_wasapi": info.has_wasapi,
+            "has_ddagrab": info.has_ddagrab,
+            "working_encoders": info.working_encoders,
+        }
+        p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        log.info("Encoder cache saved (%s): %s", key, info.working_encoders)
     except Exception as exc:
         log.debug("Encoder cache save failed: %s", exc)
 
@@ -162,22 +234,35 @@ def clear_encoder_cache() -> None:
 
 
 def _probe(path: Path) -> FFmpegInfo | None:
-    code, out = _run(path, ["-hide_banner", "-version"])
+    from concurrent.futures import ThreadPoolExecutor
+    from app.core.cpu_detect import get_cpu_vendor
+
+    cpu_vendor = get_cpu_vendor()
+    full_cached = _load_full_cache(path, cpu_vendor)
+    if full_cached is not None:
+        return full_cached
+
+    # Cold probe: run -version, -encoders, -devices concurrently
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="ff-meta") as ex:
+        f_ver = ex.submit(_run, path, ["-hide_banner", "-version"])
+        f_enc = ex.submit(_run, path, ["-hide_banner", "-encoders"])
+        f_dev = ex.submit(_run, path, ["-hide_banner", "-devices"])
+        _, out = f_ver.result()
+        _, enc_out = f_enc.result()
+        _, dev_out = f_dev.result()
+
     m = re.search(r"ffmpeg version\s+(\S+)", out)
     if not m:
         return None
     version = m.group(1)
 
-    _, enc_out = _run(path, ["-hide_banner", "-encoders"])
     encoders: set[str] = set()
     for line in enc_out.splitlines():
         parts = line.strip().split()
         if len(parts) >= 2 and len(parts[0]) >= 1:
-            # flags column then name
             if parts[0][0] in "VASD":
                 encoders.add(parts[1])
 
-    _, dev_out = _run(path, ["-hide_banner", "-devices"])
     has_gdigrab = "gdigrab" in dev_out
     has_dshow = "dshow" in dev_out
     has_wasapi = re.search(r"\bwasapi\b", dev_out) is not None
@@ -193,18 +278,12 @@ def _probe(path: Path) -> FFmpegInfo | None:
         has_ddagrab=has_ddagrab,
     )
 
-    # Use persistent encoder cache to skip the slow per-encoder probe on repeat
-    # launches. Cache is keyed by (FFmpeg version + CPU vendor) so it
-    # auto-invalidates when FFmpeg or the GPU driver changes.
-    from app.core.cpu_detect import get_cpu_vendor
-    cpu_vendor = get_cpu_vendor()
     cached = _load_encoder_cache(version, cpu_vendor)
     if cached is not None:
         info.working_encoders = cached
     else:
-        working = _probe_working_encoders(path, encoders)
-        _save_encoder_cache(version, cpu_vendor, working)
-        info.working_encoders = working
+        info.working_encoders = _probe_working_encoders(path, encoders)
+    _save_encoder_cache(path, info, cpu_vendor)
 
     return info
 

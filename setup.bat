@@ -2,6 +2,13 @@
 setlocal
 cd /d "%~dp0"
 
+if exist ".python\pythonw.exe" (
+  echo Portable Python runtime is already bundled in .python\
+  echo No installation is needed -- launching run_screenme.bat...
+  call run_screenme.bat
+  exit /b %errorlevel%
+)
+
 echo ========================================
 echo  Screenme setup (local Python + venv)
 echo ========================================
@@ -20,9 +27,8 @@ python --version
 echo.
 
 if not exist "bin\ffmpeg.exe" (
-  echo WARNING: bin\ffmpeg.exe missing.
-  echo Run:  python tools\download_ffmpeg.py
-  echo Or place ffmpeg.exe into the bin\ folder.
+  echo Downloading FFmpeg into bin\...
+  python tools\download_ffmpeg.py
   echo.
 )
 
@@ -37,8 +43,7 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 echo Installing dependencies...
-".venv\Scripts\python.exe" -m pip install --upgrade pip
-".venv\Scripts\python.exe" -m pip install -r requirements.txt
+".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt
 if errorlevel 1 (
   echo pip install failed.
   pause

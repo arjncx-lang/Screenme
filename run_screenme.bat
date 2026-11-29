@@ -24,6 +24,12 @@ if exist ".venv\Scripts\python.exe" (
   goto :check_err
 )
 
+where pythonw >nul 2>&1
+if not errorlevel 1 (
+  start "" pythonw -m app.main
+  exit /b 0
+)
+
 where python >nul 2>&1
 if errorlevel 1 (
   echo Python not found. Run setup.bat first.
