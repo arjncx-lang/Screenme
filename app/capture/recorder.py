@@ -781,8 +781,6 @@ class ScreenRecorder:
             f"{w}x{h}",
             "-draw_mouse",
             "1" if s.draw_mouse and s.show_cursor else "0",
-            "-thread_queue_size",
-            str(s.thread_queue_size),
             "-i",
             "desktop",
         ]
@@ -798,6 +796,8 @@ class ScreenRecorder:
             "cfr",
             "-g",
             str(fps * 2),
+            "-thread_queue_size",
+            str(s.thread_queue_size),
             str(out),
         ]
         return cmd
