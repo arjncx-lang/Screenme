@@ -48,6 +48,7 @@ class ControlOverlay(QWidget):
     """Always-on-top translucent recorder controls."""
 
     request_quit = Signal()
+    settings_changed = Signal(object)
     status_received = Signal(object)
     # (ok, message, path_str, error_str) — fired from worker threads
     screenshot_done = Signal(bool, str, str, str)
@@ -571,6 +572,7 @@ class ControlOverlay(QWidget):
             self.btn_pause.setEnabled(True)
             self.btn_pause.setText("Pause")
             self.btn_stop.setEnabled(True)
+            self.btn_settings.setEnabled(False)
             # Don't overwrite screenshot confirmation while toast is up
             if not self.shot_toast.isVisible():
                 fps = status.fps
@@ -592,6 +594,7 @@ class ControlOverlay(QWidget):
             self.btn_pause.setEnabled(True)
             self.btn_pause.setText("Resume")
             self.btn_stop.setEnabled(True)
+            self.btn_settings.setEnabled(False)
             if not self.shot_toast.isVisible():
                 self.meta.setText("Paused")
         elif st == RecorderState.COUNTDOWN:
@@ -599,6 +602,7 @@ class ControlOverlay(QWidget):
             self.btn_record.setText("Cancel")
             self.btn_pause.setEnabled(False)
             self.btn_stop.setEnabled(True)
+            self.btn_settings.setEnabled(False)
             self.meta.setText(status.message or "Countdown")
         elif st == RecorderState.STOPPING:
             self.timer.setText("00:00")
@@ -606,6 +610,7 @@ class ControlOverlay(QWidget):
             self.btn_record.setEnabled(False)
             self.btn_pause.setEnabled(False)
             self.btn_stop.setEnabled(False)
+            self.btn_settings.setEnabled(False)
         elif st == RecorderState.ERROR:
             self.timer.setText("00:00")
             self.dot.setStyleSheet("color:#ff5252; font-size:16px;")
@@ -616,6 +621,7 @@ class ControlOverlay(QWidget):
             self.btn_record.setEnabled(True)
             self.btn_pause.setEnabled(False)
             self.btn_stop.setEnabled(False)
+            self.btn_settings.setEnabled(True)
             self.meta.setText(status.error or "Error")
             if self._finalizing:
                 self._finalizing = False  # unblock future stop attempts
@@ -632,17 +638,18 @@ class ControlOverlay(QWidget):
             self.btn_pause.setEnabled(False)
             self.btn_pause.setText("Pause")
             self.btn_stop.setEnabled(False)
-            # If we were finalizing, show tray notification and clear the flag
-            if self._finalizing:
-                self._finalizing = False
-                if status.output_path and self._tray:
-                    path = Path(status.output_path)
-                    self._tray.showMessage(
-                        "Screenme",
-                        f"Recording saved:\n{path.parent}\n{path.name}",
-                        QSystemTrayIcon.MessageIcon.Information,
-                        4000,
-                    )
+            self.btn_settings.setEnabled(True)
+            # Show tray notification on save (manual Stop or auto-stop on low disk)
+            was_finalizing = self._finalizing
+            self._finalizing = False
+            if (was_finalizing or status.message.startswith("Saved")) and status.output_path and self._tray:
+                path = Path(status.output_path)
+                self._tray.showMessage(
+                    "Screenme",
+                    f"Recording saved:\n{path.parent}\n{path.name}",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    4000,
+                )
             if status.message:
                 self.meta.setText(status.message)
             else:
@@ -650,12 +657,20 @@ class ControlOverlay(QWidget):
 
     @Slot()
     def open_settings(self) -> None:
+        if self.recorder.is_active():
+            return
         dlg = SettingsDialog(self.settings, self)
         if dlg.exec():
             self.settings = dlg.settings
             self.recorder.settings = self.settings
+            self.setWindowFlag(
+                Qt.WindowType.WindowStaysOnTopHint,
+                bool(self.settings.always_on_top),
+            )
+            self.show()
             self._apply_exclude()
             self._refresh_ffmpeg_badge()
+            self.settings_changed.emit(self.settings)
             # Persist immediately so changes survive a crash before next manual save
             try:
                 self.settings.save()
@@ -679,17 +694,19 @@ class ControlOverlay(QWidget):
                 f"Could not open:\n{path}\n\n{exc}"
             )
 
-    def _quit_app(self) -> None:
+    def _confirm_and_stop_before_quit(self) -> bool:
+        """Handle active/finalizing recordings cleanly before closing or quitting."""
         if self._finalizing or self.recorder.state == RecorderState.STOPPING:
             QMessageBox.information(
                 self,
                 "Finalizing",
                 "Still saving the current recording — please wait a moment.",
             )
-            return
+            return False
         if self.recorder.state == RecorderState.COUNTDOWN:
             self.recorder.cancel_countdown()
-        elif self.recorder.is_active():
+            return True
+        if self.recorder.is_active():
             ans = QMessageBox.question(
                 self,
                 "Quit Screenme",
@@ -699,7 +716,7 @@ class ControlOverlay(QWidget):
                 | QMessageBox.StandardButton.Cancel,
             )
             if ans == QMessageBox.StandardButton.Cancel:
-                return
+                return False
             if ans == QMessageBox.StandardButton.Yes:
                 name, _ok = self._prompt_save_filename()
                 try:
@@ -708,6 +725,11 @@ class ControlOverlay(QWidget):
                     pass
             else:
                 self.recorder.force_abort()
+        return True
+
+    def _quit_app(self) -> None:
+        if not self._confirm_and_stop_before_quit():
+            return
         self.request_quit.emit()
         QApplication.instance().quit()
 
@@ -722,6 +744,9 @@ class ControlOverlay(QWidget):
                 2500,
             )
             return
-        if self.recorder.is_active():
-            self.recorder.force_abort()
+        if not self._confirm_and_stop_before_quit():
+            event.ignore()
+            return
+        self.request_quit.emit()
         event.accept()
+        QApplication.instance().quit()

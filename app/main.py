@@ -150,7 +150,7 @@ def main() -> int:
         overlay = ControlOverlay(settings)
         overlay.show()
 
-        # Global hotkeys → queue into Qt main thread
+        # Global hotkeys → queue into Qt main thread (reloaded live on Settings Save)
         hotkeys = HotkeyManager()
 
         def _invoke(fn):
@@ -158,11 +158,16 @@ def main() -> int:
 
             QMetaObject.invokeMethod(overlay, fn, QtCoreQt.ConnectionType.QueuedConnection)
 
-        hotkeys.register(settings.hotkey_start_stop, lambda: _invoke("toggle_record"))
-        hotkeys.register(settings.hotkey_pause, lambda: _invoke("toggle_pause"))
-        hotkeys.register(settings.hotkey_cancel, lambda: _invoke("abort_record"))
-        if not hotkeys.start():
-            log.warning("Hotkeys unavailable")
+        def _apply_hotkeys(cur_settings: Settings) -> None:
+            hotkeys.clear()
+            hotkeys.register(cur_settings.hotkey_start_stop, lambda: _invoke("toggle_record"))
+            hotkeys.register(cur_settings.hotkey_pause, lambda: _invoke("toggle_pause"))
+            hotkeys.register(cur_settings.hotkey_cancel, lambda: _invoke("abort_record"))
+            if not hotkeys.start():
+                log.warning("Hotkeys unavailable")
+
+        _apply_hotkeys(settings)
+        overlay.settings_changed.connect(_apply_hotkeys)
 
         def _cleanup():
             hotkeys.stop()

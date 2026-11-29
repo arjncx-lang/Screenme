@@ -460,6 +460,9 @@ class DualAudioRecorder:
         self._mic_cooldown.clear()
         self._sys_cooldown.clear()
 
+        if self.mode not in ("mic", "system", "both"):
+            return
+
         mic_rec = None
         sys_rec = None
 
@@ -469,9 +472,11 @@ class DualAudioRecorder:
             sys_rec = self._open_loopback(sc)
 
         if mic_rec is None and sys_rec is None:
-            self._error = "No audio devices available for selected mode"
-            log.error(self._error)
-            return
+            log.warning(
+                "No audio devices available at start for mode=%s; "
+                "recording silence and waiting for device connection",
+                self.mode,
+            )
 
         assert self._path is not None
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -484,8 +489,8 @@ class DualAudioRecorder:
 
                 start_mono = time.monotonic()
                 last_probe = start_mono
-                mic_retry_at = 0.0
-                sys_retry_at = 0.0
+                mic_retry_at = start_mono + _HOTPLUG_RETRY_DELAY if mic_rec is None else 0.0
+                sys_retry_at = start_mono + _HOTPLUG_RETRY_DELAY if sys_rec is None else 0.0
 
                 while not self._stop.is_set():
                     now = time.monotonic()
@@ -528,7 +533,10 @@ class DualAudioRecorder:
                     if mic_rec is not None:
                         try:
                             data = mic_rec.record(numframes=self.block_frames)
-                            chunks.append(self._to_stereo(data) * self.mic_volume)
+                            stereo = self._to_stereo(data)
+                            if self.mic_volume != 1.0:
+                                stereo = stereo * self.mic_volume
+                            chunks.append(stereo)
                             self._mic_failures = 0
                             self._failed_mic_name = ""
                         except Exception as exc:
@@ -552,9 +560,10 @@ class DualAudioRecorder:
                     if sys_rec is not None:
                         try:
                             data = sys_rec.record(numframes=self.block_frames)
-                            chunks.append(
-                                self._to_stereo(data) * self.system_volume
-                            )
+                            stereo = self._to_stereo(data)
+                            if self.system_volume != 1.0:
+                                stereo = stereo * self.system_volume
+                            chunks.append(stereo)
                             self._sys_failures = 0
                             self._failed_sys_name = ""
                         except Exception as exc:

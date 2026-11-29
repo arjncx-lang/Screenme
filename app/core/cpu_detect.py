@@ -43,8 +43,11 @@ def _detect_cpu_vendor() -> str:
     if vendor != "unknown":
         return vendor
 
-    # ── 2. WMI query (Windows only, most reliable) ──
+    # ── 2. Registry + WMI query (Windows only) ──
     if platform.system() == "Windows":
+        vendor = _winreg_cpu_vendor()
+        if vendor != "unknown":
+            return vendor
         vendor = _wmi_cpu_vendor()
         if vendor != "unknown":
             return vendor
@@ -69,6 +72,28 @@ def _parse_vendor(text: str) -> str:
         return "intel"
     if "authenticamd" in text or "amd" in text:
         return "amd"
+    return "unknown"
+
+
+def _winreg_cpu_vendor() -> str:
+    """Fast (<1ms) CPU vendor lookup via Windows Registry (no subprocess)."""
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+        ) as key:
+            for value_name in ("VendorIdentifier", "ProcessorNameString"):
+                try:
+                    val, _ = winreg.QueryValueEx(key, value_name)
+                    vendor = _parse_vendor(str(val))
+                    if vendor != "unknown":
+                        return vendor
+                except OSError:
+                    continue
+    except Exception as exc:
+        log.debug("Registry CPU query failed: %s", exc)
     return "unknown"
 
 

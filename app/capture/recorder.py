@@ -19,7 +19,7 @@ from typing import Callable
 from app.capture.audio_recorder import DualAudioRecorder
 from app.capture.devices import resolve_capture_geometry
 from app.core.ffmpeg_finder import FFmpegInfo, find_ffmpeg_info, pick_video_encoder
-from app.core.paths import temp_dir
+from app.core.paths import clean_stale_temp_files, temp_dir
 from app.core.settings import QUALITY_PRESETS, RESOLUTION_PRESETS, Settings
 
 log = logging.getLogger("screenme.recorder")
@@ -166,7 +166,6 @@ class ScreenRecorder:
             if self._state not in (
                 RecorderState.RECORDING,
                 RecorderState.PAUSED,
-                RecorderState.STOPPING,
             ):
                 return None
 
@@ -341,6 +340,8 @@ class ScreenRecorder:
                     except Exception:
                         pass
                     self._audio = None
+                self._cleanup_segments()
+                self._discard_pending_session()
 
                 hint = self._friendly_ffmpeg_error(tail)
                 self._set_state(
@@ -391,6 +392,9 @@ class ScreenRecorder:
         self._stop_timer.clear()
 
         def _loop():
+            import shutil as _shutil
+
+            tick = 0
             while not self._stop_timer.is_set():
                 if self._state == RecorderState.RECORDING:
                     elapsed = self._elapsed_offset + (
@@ -406,6 +410,26 @@ class ScreenRecorder:
                             encoder=self._encoder_used,
                         )
                     )
+                    tick += 1
+                    # Check free disk space every ~5s so an unattended recording
+                    # auto-saves cleanly before hitting 0 bytes.
+                    if tick % 20 == 0:
+                        try:
+                            free_bytes = _shutil.disk_usage(self.settings.output_dir).free
+                            if free_bytes < 256 * 1024 * 1024:
+                                log.warning(
+                                    "Low disk space (%d MB free); auto-stopping recording",
+                                    free_bytes // (1024 * 1024),
+                                )
+                                self._stop_timer.set()
+                                threading.Thread(
+                                    target=self.stop,
+                                    daemon=True,
+                                    name="screenme-disk-stop",
+                                ).start()
+                                break
+                        except OSError:
+                            pass
                 time.sleep(0.25)
 
         self._timer_thread = threading.Thread(
@@ -417,7 +441,15 @@ class ScreenRecorder:
         self._stop_timer.set()
 
     def _stop_capture_graceful(self) -> None:
-        # Stop audio first so WAV footer is written while video flushes
+        # Tell FFmpeg to begin draining immediately so audio/video end together,
+        # then stop audio while FFmpeg finishes flushing.
+        proc = self._proc
+        if proc and proc.poll() is None and proc.stdin:
+            try:
+                proc.stdin.write(b"q")
+                proc.stdin.flush()
+            except Exception:
+                pass
         if self._audio is not None:
             try:
                 self._audio.stop(timeout=6)
@@ -568,12 +600,18 @@ class ScreenRecorder:
 
         muxed_parts: list[Path] = []
         try:
-            for i, seg in enumerate(self._segments):
+            valid_segs: list[_Segment] = []
+            for seg in self._segments:
                 if not seg.video_path.is_file() or seg.video_path.stat().st_size < 1024:
                     log.warning("Skipping empty video segment %s", seg.video_path)
                     continue
+                valid_segs.append(seg)
+
+            # Ensure all concatenated segments share the same stream count
+            any_audio = any(self._seg_has_audio(s) for s in valid_segs)
+            for i, seg in enumerate(valid_segs):
                 part = temp_dir() / f"mux_{int(time.time() * 1000)}_{i}{final.suffix}"
-                self._mux_segment(info, seg, part)
+                self._mux_segment(info, seg, part, force_silent_audio=any_audio)
                 if part.is_file() and part.stat().st_size > 0:
                     muxed_parts.append(part)
 
@@ -609,6 +647,10 @@ class ScreenRecorder:
                 except Exception:
                     pass
             self._cleanup_segments()
+            try:
+                clean_stale_temp_files()
+            except Exception:
+                pass
 
         if final.is_file() and final.stat().st_size > 0:
             return final
@@ -640,15 +682,35 @@ class ScreenRecorder:
         except Exception as exc:
             log.debug("session.txt write failed: %s", exc)
 
-    def _mux_segment(self, info: FFmpegInfo, seg: _Segment, dst: Path) -> None:
-        has_audio = (
+    @staticmethod
+    def _seg_has_audio(seg: _Segment) -> bool:
+        return (
             seg.audio_path is not None
             and seg.audio_path.is_file()
             and seg.audio_path.stat().st_size > 1024
         )
+
+    def _mux_segment(
+        self,
+        info: FFmpegInfo,
+        seg: _Segment,
+        dst: Path,
+        *,
+        force_silent_audio: bool = False,
+    ) -> None:
+        has_audio = self._seg_has_audio(seg)
         cmd = [str(info.path), "-y", "-hide_banner", "-i", str(seg.video_path)]
-        if has_audio:
-            cmd += ["-i", str(seg.audio_path)]
+        if has_audio or force_silent_audio:
+            if has_audio:
+                cmd += ["-i", str(seg.audio_path)]
+            else:
+                # Match sibling segments that have audio so concat -c copy succeeds
+                cmd += [
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"anullsrc=channel_layout=stereo:sample_rate={self.settings.sample_rate}",
+                ]
             cmd += [
                 "-map",
                 "0:v:0",
@@ -659,7 +721,7 @@ class ScreenRecorder:
                 "-c:a",
                 "aac",
             ]
-            if self.settings.mic_noise_reduction:
+            if has_audio and self.settings.mic_noise_reduction:
                 cmd += ["-af", "afftdn=nf=-25"]
             cmd += [
                 "-b:a",

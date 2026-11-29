@@ -21,7 +21,12 @@ class HotkeyManager:
         with self._lock:
             self._bindings[combination.strip().lower()] = callback
 
+    def clear(self) -> None:
+        with self._lock:
+            self._bindings.clear()
+
     def start(self) -> bool:
+        self.stop()
         try:
             from pynput import keyboard
         except ImportError:

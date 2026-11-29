@@ -267,7 +267,7 @@ class SettingsDialog(QDialog):
         form.addRow("Cancel / Abort", self.hk_cancel)
         hint = QLabel(
             "Format: &lt;ctrl&gt;+&lt;shift&gt;+r  (pynput style). "
-            "Restart app after changing hotkeys."
+            "Applied immediately on Save."
         )
         hint.setWordWrap(True)
         hint.setTextFormat(Qt.TextFormat.RichText)
@@ -394,7 +394,10 @@ class SettingsDialog(QDialog):
         self._region_selector = RegionSelector()
         self._region_selector.region_selected.connect(self._on_region)
         self._region_selector.cancelled.connect(self._on_region_cancel)
-        self._region_selector.showFullScreen()
+        # Use show() instead of showFullScreen() so multi-monitor virtual desktop geometry is preserved
+        self._region_selector.show()
+        self._region_selector.raise_()
+        self._region_selector.activateWindow()
 
     def _on_region(self, x: int, y: int, w: int, h: int) -> None:
         self.settings.region_x = x
