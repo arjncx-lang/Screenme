@@ -1,16 +1,30 @@
-﻿"""Build both Windows release archives (standalone .exe zip + Python portable zip)."""
+﻿"""Build both Windows zero-install release archives (.exe zip + bundled-Python .bat zip)."""
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+EMBED_PY_VERSION = "3.13.1"
+EMBED_PY_URL = (
+    f"https://www.python.org/ftp/python/{EMBED_PY_VERSION}/"
+    f"python-{EMBED_PY_VERSION}-embed-amd64.zip"
+)
+PORTABLE_DEPS = [
+    "PySide6-Essentials>=6.6.0",
+    "numpy>=1.26.0",
+    "sounddevice>=0.4.6",
+    "soundcard>=0.4.3",
+    "pynput>=1.7.6",
+]
 
 
 def _read_version() -> str:
@@ -42,6 +56,16 @@ def _zip_folder(src_dir: Path, zip_path: Path, root_name: str = "Screenme") -> P
     return zip_path
 
 
+def _ensure_embed_python_zip() -> Path:
+    cache_dir = ROOT / "build" / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = cache_dir / f"python-{EMBED_PY_VERSION}-embed-amd64.zip"
+    if not zip_path.is_file() or zip_path.stat().st_size < 1_000_000:
+        print(f"Downloading embeddable Python {EMBED_PY_VERSION}...\n  {EMBED_PY_URL}")
+        urllib.request.urlretrieve(EMBED_PY_URL, zip_path)  # noqa: S310
+    return zip_path
+
+
 def build_standalone(version: str) -> Path:
     venv_py = ROOT / ".venv" / "Scripts" / "python.exe"
     py = str(venv_py) if venv_py.is_file() else sys.executable
@@ -51,9 +75,14 @@ def build_standalone(version: str) -> Path:
     bundle_dir = dist_dir / "Screenme"
     zip_path = dist_dir / f"Screenme-standalone-v{version}-win64.zip"
 
-    for d in (build_dir, bundle_dir):
+    # Preserve build/cache while cleaning PyInstaller staging dirs
+    for d in (build_dir / "Screenme", bundle_dir):
         if d.exists():
             shutil.rmtree(d)
+    spec_file = build_dir / "Screenme.spec"
+    if spec_file.exists():
+        spec_file.unlink()
+    build_dir.mkdir(parents=True, exist_ok=True)
     dist_dir.mkdir(parents=True, exist_ok=True)
 
     cmd = [
@@ -99,7 +128,10 @@ def build_standalone(version: str) -> Path:
 
 
 def build_portable(version: str) -> Path:
-    """Package pure Python source + .bat launchers + FFmpeg (no custom .exe)."""
+    """Package Python source + .bat + official signed embeddable Python + FFmpeg."""
+    venv_py = ROOT / ".venv" / "Scripts" / "python.exe"
+    pip_py = str(venv_py) if venv_py.is_file() else sys.executable
+
     dist_dir = ROOT / "dist"
     stage_dir = ROOT / "portable_build" / "Screenme"
     zip_path = dist_dir / f"Screenme-portable-v{version}.zip"
@@ -137,6 +169,55 @@ def build_portable(version: str) -> Path:
             shutil.copy2(src, stage_dir / root_file)
 
     _copy_ffmpeg(stage_dir / "bin")
+
+    # Bundle official signed embeddable Python + pre-installed site-packages
+    py_dir = stage_dir / ".python"
+    py_dir.mkdir(parents=True, exist_ok=True)
+    embed_zip = _ensure_embed_python_zip()
+    print(f"Extracting embeddable Python into {py_dir}...")
+    with zipfile.ZipFile(embed_zip, "r") as zf:
+        zf.extractall(py_dir)
+
+    pth_files = list(py_dir.glob("python*._pth"))
+    if not pth_files:
+        raise RuntimeError("python*._pth not found in embeddable archive")
+    mm = "".join(EMBED_PY_VERSION.split(".")[:2])
+    pth_files[0].write_text(
+        f"python{mm}.zip\n.\n..\nLib\\site-packages\nimport site\n",
+        encoding="ascii",
+    )
+
+    site_packages = py_dir / "Lib" / "site-packages"
+    site_packages.mkdir(parents=True, exist_ok=True)
+    print("Installing portable runtime dependencies into .python/Lib/site-packages...")
+    subprocess.run(
+        [
+            pip_py,
+            "-m",
+            "pip",
+            "install",
+            "--no-cache-dir",
+            "--upgrade",
+            "--target",
+            str(site_packages),
+            *PORTABLE_DEPS,
+        ],
+        check=True,
+    )
+
+    # Smoke-check isolated imports inside the staged embeddable runtime
+    env = dict(os.environ, PYTHONNOUSERSITE="1")
+    subprocess.run(
+        [
+            str(py_dir / "python.exe"),
+            "-c",
+            "import app.main, PySide6.QtWidgets, numpy, sounddevice, soundcard, pynput.keyboard",
+        ],
+        cwd=str(stage_dir),
+        env=env,
+        check=True,
+    )
+
     return _zip_folder(stage_dir, zip_path)
 
 
