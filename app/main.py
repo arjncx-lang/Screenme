@@ -57,6 +57,7 @@ def main() -> int:
     from app.core.logging_setup import setup_logging
     from app.core.paths import lock_file
     from app.core.settings import Settings
+    from app.ui.icons import app_icon
     from app.ui.overlay import ControlOverlay
     from app.ui.styles import APP_STYLE
 
@@ -135,6 +136,17 @@ def main() -> int:
         if stale:
             log.info("Cleaned %d stale temp file(s) from a previous crash", stale)
 
+        # Own taskbar/notification identity (and icon) instead of python.exe's
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                    "Screenme.Recorder"
+                )
+            except Exception:
+                pass
+
         # High-DPI
         QApplication.setHighDpiScaleFactorRoundingPolicy(
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
@@ -145,6 +157,7 @@ def main() -> int:
         app.setOrganizationName("Screenme")
         app.setQuitOnLastWindowClosed(False)
         app.setStyleSheet(APP_STYLE)
+        app.setWindowIcon(app_icon())
 
         settings = Settings.load()
         overlay = ControlOverlay(settings)

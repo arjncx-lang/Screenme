@@ -1,4 +1,4 @@
-"""Build a standalone zero-install Screenme Windows zip (with bundled FFmpeg)."""
+﻿"""Build a standalone zero-install Screenme Windows zip (with bundled FFmpeg)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 DIST_NAME = f"Screenme-standalone-v{VERSION}-win64"
 
 
@@ -43,6 +43,8 @@ def main() -> int:
         "--windowed",
         "--name",
         "Screenme",
+        "--icon",
+        str(ROOT / "assets" / "screenme.ico"),
         "--specpath",
         str(build_dir),
         "--paths",
@@ -59,7 +61,7 @@ def main() -> int:
         "sounddevice",
         str(ROOT / "app" / "main.py"),
     ]
-    print("Running PyInstaller…")
+    print("Running PyInstaller...")
     proc = subprocess.run(cmd, cwd=str(ROOT))
     if proc.returncode != 0 or not (bundle_dir / "Screenme.exe").is_file():
         print("ERROR: PyInstaller build failed", file=sys.stderr)
@@ -86,7 +88,7 @@ def main() -> int:
                 zf.write(file, arcname=str(arcname))
 
     size_mb = zip_path.stat().st_size / (1024 * 1024)
-    print(f"OK → {zip_path} ({size_mb:.1f} MB)")
+    print(f"OK -> {zip_path} ({size_mb:.1f} MB)")
     return 0
 
 

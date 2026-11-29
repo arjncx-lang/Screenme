@@ -353,6 +353,13 @@ def resolve_capture_geometry(
     """Return (offset_x, offset_y, width, height) for gdigrab."""
     if capture_mode == "region" and region:
         x, y, w, h = region
+        # Clamp into the virtual desktop; gdigrab fails on out-of-range regions
+        # (e.g. a monitor was unplugged since the region was saved).
+        vx, vy, vw, vh = virtual_desktop_size()
+        x = max(vx, min(int(x), vx + vw - 2))
+        y = max(vy, min(int(y), vy + vh - 2))
+        w = min(int(w), vx + vw - x)
+        h = min(int(h), vy + vh - y)
         # gdigrab requires even dimensions for yuv420p
         w -= w % 2
         h -= h % 2

@@ -1,4 +1,4 @@
-"""Download FFmpeg essentials into Screenme/bin."""
+﻿"""Download FFmpeg essentials into Screenme/bin."""
 
 from __future__ import annotations
 
@@ -17,12 +17,12 @@ URL = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-mas
 def main() -> int:
     BIN.mkdir(parents=True, exist_ok=True)
     target = BIN / "ffmpeg.exe"
-    print(f"Downloading FFmpeg essentials…\n  {URL}")
+    print(f"Downloading FFmpeg essentials...\n  {URL}")
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
         zip_path = td_path / "ffmpeg.zip"
         urllib.request.urlretrieve(URL, zip_path)  # noqa: S310
-        print("Extracting…")
+        print("Extracting...")
         with zipfile.ZipFile(zip_path, "r") as zf:
             zf.extractall(td_path / "out")
         ffmpeg = next((td_path / "out").rglob("ffmpeg.exe"), None)
@@ -33,7 +33,7 @@ def main() -> int:
         shutil.copy2(ffmpeg, target)
         if ffprobe:
             shutil.copy2(ffprobe, BIN / "ffprobe.exe")
-    print(f"OK → {target}")
+    print(f"OK -> {target}")
     return 0
 
 

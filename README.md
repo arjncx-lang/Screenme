@@ -14,6 +14,8 @@ Everything runs **on your PC** - no cloud upload.
 - Idle screenshots → `%USERPROFILE%\Pictures\Screenme\` (outside video output folder)
 - Timer resets to `00:00` on Stop
 - Pause / resume, countdown, region select, global hotkeys, tray, single-instance guard
+- **Stability (v1.3.0):** audio never stops the recording — if a mic/speaker is unplugged, replugged, switched, hangs, or missing entirely, Screenme records silence for the gap, keeps retrying with back-off, and resumes automatically; if FFmpeg crashes, the part already recorded is saved as `recording_recovered.mp4`; hardware-encoder failures fall back to x264; corrupt settings are reset safely
+- Logo/icon is generated in code (`python tools\make_icon.py` regenerates `assets\screenme.ico`)
 
 ## Quick start (standalone zip from Releases — no install needed)
 

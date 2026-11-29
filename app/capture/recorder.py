@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
-import queue
 import re
 import shlex
 import subprocess
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum, auto
@@ -83,7 +83,9 @@ class ScreenRecorder:
         self._session_dir: Path | None = None
         self._session_start_dt: datetime | None = None
         self._session_end_dt: datetime | None = None
-        self._stderr_q: queue.Queue[str] = queue.Queue()
+        self._stderr_q: deque[str] = deque(maxlen=200)  # bounded: long sessions can't leak
+        self._ready = threading.Event()  # set once FFmpeg has opened input + encoder
+        self._video_t0 = 0.0  # monotonic time FFmpeg opened the capture (video t=0)
         self._last_fps = 0.0
         self._encoder_used = ""
         self._countdown_cancel = threading.Event()
@@ -122,25 +124,46 @@ class ScreenRecorder:
             self._final_path = self._session_dir / f"recording{ext}"
             self._countdown_cancel.clear()
 
-        countdown = max(0, int(self.settings.countdown_seconds))
-        if countdown > 0:
-            self._set_state(RecorderState.COUNTDOWN, message=f"Starting in {countdown}…")
-            threading.Thread(
-                target=self._countdown_then_record,
-                args=(countdown,),
-                daemon=True,
-                name="screenme-countdown",
-            ).start()
-        else:
-            self._begin_segment()
+            countdown = max(0, int(self.settings.countdown_seconds))
+            if countdown > 0:
+                self._set_state(RecorderState.COUNTDOWN, message=f"Starting in {countdown}…")
+                threading.Thread(
+                    target=self._countdown_then_record,
+                    args=(countdown,),
+                    daemon=True,
+                    name="screenme-countdown",
+                ).start()
+                return
+            try:
+                self._begin_segment()
+            except Exception:
+                self._abandon_failed_start()
+                raise
+
+    def _abandon_failed_start(self) -> None:
+        """Undo a start that never reached RECORDING (no leaked procs/folders)."""
+        self._kill_ffmpeg()
+        if self._audio is not None:
+            try:
+                self._audio.stop(timeout=2)
+            except Exception:
+                pass
+            self._audio = None
+        self._stop_timer_loop()
+        self._cleanup_segments()
+        self._discard_pending_session()
+        self._elapsed_offset = 0.0
+        self._segment_started = 0.0
+        self._state = RecorderState.IDLE
 
     def cancel_countdown(self) -> None:
         self._countdown_cancel.set()
-        if self._state == RecorderState.COUNTDOWN:
-            self._discard_pending_session()
-            self._elapsed_offset = 0.0
-            self._segment_started = 0.0
-            self._set_state(RecorderState.IDLE, message="Countdown cancelled")
+        with self._lock:
+            if self._state == RecorderState.COUNTDOWN:
+                self._discard_pending_session()
+                self._elapsed_offset = 0.0
+                self._segment_started = 0.0
+                self._set_state(RecorderState.IDLE, message="Countdown cancelled")
 
     def pause(self) -> None:
         with self._lock:
@@ -202,6 +225,12 @@ class ScreenRecorder:
 
     def force_abort(self) -> None:
         with self._lock:
+            if (
+                self._state == RecorderState.IDLE
+                and self._proc is None
+                and self._audio is None
+            ):
+                return  # nothing to abort (e.g. a finished stop just completed)
             self._countdown_cancel.set()
             self._kill_ffmpeg()
             if self._audio:
@@ -222,17 +251,21 @@ class ScreenRecorder:
 
     def _countdown_then_record(self, seconds: int) -> None:
         for i in range(seconds, 0, -1):
-            if self._countdown_cancel.is_set():
+            with self._lock:
+                if self._countdown_cancel.is_set() or self._state != RecorderState.COUNTDOWN:
+                    return
+                self._set_state(RecorderState.COUNTDOWN, message=f"Starting in {i}…")
+            if self._countdown_cancel.wait(1):
                 return
-            self._set_state(RecorderState.COUNTDOWN, message=f"Starting in {i}…")
-            time.sleep(1)
-        if self._countdown_cancel.is_set():
-            return
-        try:
-            self._begin_segment()
-        except Exception as exc:
-            log.exception("Failed to start recording")
-            self._set_state(RecorderState.ERROR, error=str(exc))
+        with self._lock:
+            if self._countdown_cancel.is_set() or self._state != RecorderState.COUNTDOWN:
+                return
+            try:
+                self._begin_segment()
+            except Exception as exc:
+                log.exception("Failed to start recording")
+                self._abandon_failed_start()
+                self._set_state(RecorderState.ERROR, error=str(exc))
 
     def _begin_segment(self) -> None:
         info = find_ffmpeg_info()
@@ -263,7 +296,51 @@ class ScreenRecorder:
         video_out = temp_dir() / f"seg_{stamp}.mkv"
         audio_out = temp_dir() / f"seg_{stamp}.wav"
 
-        # Start audio first (slight head start so we don't miss first frames of sound)
+        creation = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0  # type: ignore[attr-defined]
+
+        # Launch FFmpeg first and wait until it has opened the capture + encoder;
+        # audio starts only then so both streams share (nearly) the same t=0.
+        # If a hardware encoder refuses to start, retry once with software x264.
+        encoder_override = ""
+        proc: subprocess.Popen | None = None
+        for attempt in (0, 1):
+            cmd = self._build_video_cmd(info, video_out, encoder_override)
+            log.info("FFmpeg cmd: %s", " ".join(shlex.quote(c) for c in cmd))
+            self._ready.clear()
+            self._stderr_q.clear()
+            self._video_t0 = 0.0
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    creationflags=creation,
+                )
+            except Exception as exc:
+                raise RuntimeError(f"Failed to launch FFmpeg: {exc}") from exc
+            self._proc = proc
+            self._stderr_thread = threading.Thread(
+                target=self._read_stderr,
+                args=(proc,),
+                daemon=True,
+                name="screenme-ffmpeg-stderr",
+            )
+            self._stderr_thread.start()
+
+            tail = self._wait_ffmpeg_ready(proc)
+            if tail is None:
+                break
+            self._proc = None
+            log.error("FFmpeg failed to start (encoder=%s)\n%s", self._encoder_used, tail)
+            if attempt == 0 and self._encoder_used != "libx264":
+                log.warning("Retrying with software encoder libx264")
+                encoder_override = "libx264"
+                continue
+            raise RuntimeError(
+                self._friendly_ffmpeg_error(tail) or "FFmpeg failed to start. See log."
+            )
+
         audio_path: Path | None = None
         if (self.settings.audio_mode or "none").lower() != "none":
             self._audio = DualAudioRecorder(
@@ -274,27 +351,8 @@ class ScreenRecorder:
                 mic_name=self.settings.mic_device,
                 system_name=self.settings.system_device,
             )
-            self._audio.start(audio_out)
+            self._audio.start(audio_out, t0=self._video_t0 or None)
             audio_path = audio_out
-            time.sleep(0.05)
-
-        cmd = self._build_video_cmd(info, video_out)
-        log.info("FFmpeg cmd: %s", " ".join(shlex.quote(c) for c in cmd))
-
-        creation = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0  # type: ignore[attr-defined]
-        try:
-            self._proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                creationflags=creation,
-            )
-        except Exception as exc:
-            if self._audio:
-                self._audio.stop(timeout=2)
-                self._audio = None
-            raise RuntimeError(f"Failed to launch FFmpeg: {exc}") from exc
 
         self._segments.append(
             _Segment(video_path=video_out, audio_path=audio_path, started_at=time.monotonic())
@@ -303,10 +361,6 @@ class ScreenRecorder:
         if not self._session_started:
             self._session_started = self._segment_started
 
-        self._stderr_thread = threading.Thread(
-            target=self._read_stderr, daemon=True, name="screenme-ffmpeg-stderr"
-        )
-        self._stderr_thread.start()
         self._start_timer_loop()
         self._set_state(
             RecorderState.RECORDING,
@@ -314,40 +368,66 @@ class ScreenRecorder:
             output_path=str(self._final_path or ""),
             encoder=self._encoder_used,
         )
-        threading.Thread(target=self._watch_process, daemon=True).start()
+        threading.Thread(
+            target=self._watch_process, args=(proc,), daemon=True, name="screenme-watch"
+        ).start()
 
-    def _watch_process(self) -> None:
-        proc = self._proc
-        if not proc:
-            return
+    def _wait_ffmpeg_ready(self, proc: subprocess.Popen, timeout: float = 8.0) -> str | None:
+        """Return None when FFmpeg is capturing, or its stderr tail if it died."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._ready.is_set():
+                return None
+            if proc.poll() is not None:
+                if self._stderr_thread is not None:
+                    self._stderr_thread.join(timeout=1)
+                return "\n".join(list(self._stderr_q)[-40:]) or f"exit code {proc.returncode}"
+            time.sleep(0.02)
+        return None  # slow start but alive: carry on
+
+    def _watch_process(self, proc: subprocess.Popen) -> None:
         code = proc.wait()
         with self._lock:
-            if self._state == RecorderState.RECORDING and code not in (0, None):
-                err_lines = []
-                while not self._stderr_q.empty():
-                    try:
-                        err_lines.append(self._stderr_q.get_nowait())
-                    except queue.Empty:
-                        break
-                tail = "\n".join(err_lines[-40:])
-                log.error("FFmpeg exited early code=%s\n%s", code, tail)
-                self._stop_timer_loop()
-                # Stop the audio capture thread so it doesn't keep running
-                # (consuming CPU and writing to the WAV) after FFmpeg has crashed.
-                if self._audio:
-                    try:
-                        self._audio.stop(timeout=2)
-                    except Exception:
-                        pass
-                    self._audio = None
-                self._cleanup_segments()
-                self._discard_pending_session()
+            # Ignore processes we stopped ourselves (pause/stop/abort) or stale ones
+            if (
+                proc is not self._proc
+                or self._state != RecorderState.RECORDING
+                or code in (0, None)
+            ):
+                return
+            tail = "\n".join(list(self._stderr_q)[-40:])
+            log.error("FFmpeg exited early code=%s\n%s", code, tail)
+            self._proc = None
+            self._stop_timer_loop()
+            if self._audio:
+                try:
+                    self._audio.stop(timeout=2)
+                except Exception:
+                    pass
+                self._audio = None
 
-                hint = self._friendly_ffmpeg_error(tail)
+            hint = self._friendly_ffmpeg_error(tail)
+            reason = hint or f"FFmpeg exited unexpectedly (code {code}). See log."
+
+            # Try to keep whatever was captured instead of throwing it away
+            salvaged: Path | None = None
+            self._session_end_dt = datetime.now()
+            try:
+                salvaged = self._finalize_output(custom_name="recording_recovered")
+            except Exception:
+                log.exception("Salvage after FFmpeg crash failed")
+            self._elapsed_offset = 0.0
+            self._segment_started = 0.0
+            if salvaged:
                 self._set_state(
                     RecorderState.ERROR,
-                    error=hint or f"FFmpeg exited (code {code}). See log.",
+                    error=f"{reason}\n\nThe part recorded so far was saved:\n{salvaged}",
+                    output_path=str(salvaged),
                 )
+            else:
+                self._cleanup_segments()
+                self._discard_pending_session()
+                self._set_state(RecorderState.ERROR, error=reason)
 
     @staticmethod
     def _friendly_ffmpeg_error(tail: str) -> str:
@@ -363,39 +443,54 @@ class ScreenRecorder:
             return "Audio device not found. Check Settings → Audio devices."
         return ""
 
-    def _read_stderr(self) -> None:
-        proc = self._proc
-        if not proc or not proc.stderr:
+    def _read_stderr(self, proc: subprocess.Popen) -> None:
+        if not proc.stderr:
             return
         fps_re = re.compile(r"fps=\s*([\d.]+)")
+        pending = b""
         try:
-            for raw in iter(proc.stderr.readline, b""):
-                try:
-                    line = raw.decode("utf-8", errors="replace").rstrip()
-                except Exception:
-                    continue
-                if not line:
-                    continue
-                self._stderr_q.put(line)
-                m = fps_re.search(line)
-                if m:
-                    try:
-                        self._last_fps = float(m.group(1))
-                    except ValueError:
-                        pass
-                if "error" in line.lower() or "failed" in line.lower():
-                    log.warning("ffmpeg: %s", line)
+            # FFmpeg ends progress lines with \r, so split on both \r and \n
+            while True:
+                chunk = proc.stderr.read1(4096)  # type: ignore[attr-defined]
+                if not chunk:
+                    break
+                pending += chunk
+                parts = re.split(rb"[\r\n]+", pending)
+                pending = parts.pop()
+                if len(pending) > 65536:
+                    pending = b""
+                for raw in parts:
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    if line.startswith("Input #0"):
+                        self._video_t0 = time.monotonic()
+                    if line.startswith("Output #0"):
+                        self._ready.set()
+                    m = fps_re.search(line)
+                    if m:
+                        try:
+                            self._last_fps = float(m.group(1))
+                        except ValueError:
+                            pass
+                        continue  # progress spam stays out of the error tail
+                    self._stderr_q.append(line)
+                    low = line.lower()
+                    if "error" in low or "failed" in low:
+                        log.warning("ffmpeg: %s", line)
         except Exception:
             pass
 
     def _start_timer_loop(self) -> None:
-        self._stop_timer.clear()
+        self._stop_timer.set()  # retire any previous loop (e.g. after resume)
+        stop = threading.Event()
+        self._stop_timer = stop
 
         def _loop():
             import shutil as _shutil
 
             tick = 0
-            while not self._stop_timer.is_set():
+            while not stop.is_set():
                 if self._state == RecorderState.RECORDING:
                     elapsed = self._elapsed_offset + (
                         time.monotonic() - self._segment_started
@@ -421,7 +516,7 @@ class ScreenRecorder:
                                     "Low disk space (%d MB free); auto-stopping recording",
                                     free_bytes // (1024 * 1024),
                                 )
-                                self._stop_timer.set()
+                                stop.set()
                                 threading.Thread(
                                     target=self.stop,
                                     daemon=True,
@@ -430,7 +525,7 @@ class ScreenRecorder:
                                 break
                         except OSError:
                             pass
-                time.sleep(0.25)
+                stop.wait(0.25)
 
         self._timer_thread = threading.Thread(
             target=_loop, daemon=True, name="screenme-timer"
@@ -721,8 +816,10 @@ class ScreenRecorder:
                 "-c:a",
                 "aac",
             ]
-            if has_audio and self.settings.mic_noise_reduction:
-                cmd += ["-af", "afftdn=nf=-25"]
+            # apad: if audio ends early (device lost), keep the full video and
+            # pad with silence; -shortest then ends at the (finite) video.
+            af = "afftdn=nf=-25,apad" if (has_audio and self.settings.mic_noise_reduction) else "apad"
+            cmd += ["-af", af]
             cmd += [
                 "-b:a",
                 f"{max(64, int(self.settings.audio_bitrate_kbps))}k",
@@ -811,7 +908,9 @@ class ScreenRecorder:
                     pass
         self._segments.clear()
 
-    def _build_video_cmd(self, info: FFmpegInfo, out: Path) -> list[str]:
+    def _build_video_cmd(
+        self, info: FFmpegInfo, out: Path, encoder_override: str = ""
+    ) -> list[str]:
         s = self.settings
         ox, oy, w, h = resolve_capture_geometry(
             s.capture_mode,
@@ -819,7 +918,9 @@ class ScreenRecorder:
             (s.region_x, s.region_y, s.region_w, s.region_h),
         )
         fps = max(1, min(120, int(s.framerate)))
-        encoder = pick_video_encoder(s.video_codec, s.use_hardware_encode, info)
+        encoder = encoder_override or pick_video_encoder(
+            s.video_codec, s.use_hardware_encode, info
+        )
         self._encoder_used = encoder
         q = QUALITY_PRESETS.get(s.quality, QUALITY_PRESETS["high"])
 
@@ -860,6 +961,8 @@ class ScreenRecorder:
             str(fps * 2),
             "-thread_queue_size",
             str(s.thread_queue_size),
+            "-flush_packets",
+            "1",
             str(out),
         ]
         return cmd

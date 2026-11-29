@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import copy
+import os
 from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -17,6 +20,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QSpinBox,
     QTabWidget,
@@ -26,6 +30,7 @@ from PySide6.QtWidgets import (
 
 from app.capture.devices import list_monitors
 from app.core.ffmpeg_finder import encoder_label, find_ffmpeg_info
+from app.core.hotkeys import validate_hotkey
 from app.core.settings import Settings
 from app.ui.region_select import RegionSelector
 
@@ -35,7 +40,8 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Screenme Settings")
         self.setMinimumSize(560, 640)
-        self.settings = settings
+        # Work on a copy so Cancel (or a region pick) never mutates live settings
+        self.settings = copy.deepcopy(settings)
         self._region_selector: RegionSelector | None = None
 
         root = QVBoxLayout(self)
@@ -498,6 +504,36 @@ class SettingsDialog(QDialog):
 
     def _on_save(self) -> None:
         s = self.settings
+
+        hotkeys = {
+            "Start / Stop": self.hk_start.text().strip() or s.hotkey_start_stop,
+            "Pause / Resume": self.hk_pause.text().strip() or s.hotkey_pause,
+            "Cancel / Abort": self.hk_cancel.text().strip() or s.hotkey_cancel,
+        }
+        for label, combo in hotkeys.items():
+            if not validate_hotkey(combo):
+                QMessageBox.warning(
+                    self,
+                    "Invalid hotkey",
+                    f"'{combo}' is not a valid hotkey for {label}.\n"
+                    "Use the format <ctrl>+<shift>+r",
+                )
+                return
+        if len({c.lower() for c in hotkeys.values()}) != len(hotkeys):
+            QMessageBox.warning(self, "Duplicate hotkeys", "Each action needs a different hotkey.")
+            return
+
+        out_dir = self.output_dir.text().strip() or s.output_dir
+        try:
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            if not os.access(out_dir, os.W_OK):
+                raise PermissionError("folder is not writable")
+        except Exception as exc:
+            QMessageBox.warning(
+                self, "Save folder unusable", f"Cannot use '{out_dir}':\n{exc}"
+            )
+            return
+
         s.capture_mode = self.capture_mode.currentData()
         s.monitor_index = int(self.monitor.currentData() or 0)
         s.framerate = int(self.fps.currentData() or 30)
@@ -525,12 +561,12 @@ class SettingsDialog(QDialog):
         s.sample_rate = int(self.sample_rate.currentData() or 48000)
         s.mic_noise_reduction = self.mic_noise_reduction.isChecked()
 
-        s.output_dir = self.output_dir.text().strip() or s.output_dir
+        s.output_dir = out_dir
         s.filename_pattern = self.filename_pattern.text().strip() or s.filename_pattern
 
-        s.hotkey_start_stop = self.hk_start.text().strip() or s.hotkey_start_stop
-        s.hotkey_pause = self.hk_pause.text().strip() or s.hotkey_pause
-        s.hotkey_cancel = self.hk_cancel.text().strip() or s.hotkey_cancel
+        s.hotkey_start_stop = hotkeys["Start / Stop"]
+        s.hotkey_pause = hotkeys["Pause / Resume"]
+        s.hotkey_cancel = hotkeys["Cancel / Abort"]
 
         s.exclude_overlay_from_capture = self.exclude_overlay.isChecked()
         s.always_on_top = self.always_on_top.isChecked()

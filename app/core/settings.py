@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import tempfile
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -72,11 +73,85 @@ class Settings:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    def sanitize(self) -> "Settings":
+        """Coerce every field to a valid type/range so bad JSON can't crash the app."""
+        d = Settings()
+
+        def _int(name: str, lo: int, hi: int, even: bool = False) -> None:
+            try:
+                v = int(getattr(self, name))
+            except (TypeError, ValueError):
+                v = getattr(d, name)
+            v = max(lo, min(hi, v))
+            if even:
+                v -= v % 2
+            setattr(self, name, v)
+
+        def _float(name: str, lo: float, hi: float) -> None:
+            try:
+                v = float(getattr(self, name))
+            except (TypeError, ValueError):
+                v = getattr(d, name)
+            if v != v:  # NaN
+                v = getattr(d, name)
+            setattr(self, name, max(lo, min(hi, v)))
+
+        def _choice(name: str, allowed) -> None:
+            if getattr(self, name) not in allowed:
+                setattr(self, name, getattr(d, name))
+
+        def _bool(name: str) -> None:
+            if not isinstance(getattr(self, name), bool):
+                setattr(self, name, getattr(d, name))
+
+        def _str(name: str) -> None:
+            v = getattr(self, name)
+            if not isinstance(v, str) or (not v.strip() and name not in ("mic_device", "system_device")):
+                setattr(self, name, getattr(d, name))
+            else:
+                setattr(self, name, v.strip())
+
+        _int("monitor_index", 0, 63)
+        _int("region_x", -32768, 32768)
+        _int("region_y", -32768, 32768)
+        _int("region_w", 16, 16384)
+        _int("region_h", 16, 16384)
+        _int("framerate", 1, 120)
+        _int("custom_width", 320, 7680, even=True)
+        _int("custom_height", 240, 4320, even=True)
+        _int("video_bitrate_kbps", 1000, 100000)
+        _int("audio_bitrate_kbps", 64, 512)
+        _int("countdown_seconds", 0, 15)
+        _int("thread_queue_size", 64, 4096)
+        _choice("capture_mode", ("monitor", "region", "full_desktop"))
+        _choice("resolution_mode", tuple(RESOLUTION_PRESETS))
+        _choice("quality", tuple(QUALITY_PRESETS))
+        _choice("container", ("mp4", "mkv"))
+        _choice("bitrate_mode", ("crf", "bitrate"))
+        _choice("audio_mode", ("none", "mic", "system", "both"))
+        _choice("sample_rate", (44100, 48000))
+        _float("mic_volume", 0.0, 2.0)
+        _float("system_volume", 0.0, 2.0)
+        _float("overlay_opacity", 0.3, 1.0)
+        for b in (
+            "show_cursor", "mic_noise_reduction", "always_on_top", "minimize_to_tray",
+            "exclude_overlay_from_capture", "draw_mouse", "use_hardware_encode",
+        ):
+            _bool(b)
+        for s in (
+            "video_codec", "mic_device", "system_device", "output_dir", "filename_pattern",
+            "hotkey_start_stop", "hotkey_pause", "hotkey_cancel",
+        ):
+            _str(s)
+        if not re.fullmatch(r"\d{1,5}[kKmMgG]?", self.rtbufsize or ""):
+            self.rtbufsize = d.rtbufsize
+        return self
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Settings":
         known = {f.name for f in fields(cls)}
         filtered = {k: v for k, v in data.items() if k in known}
-        return cls(**filtered)
+        return cls(**filtered).sanitize()
 
     def save(self, path: Path | None = None) -> None:
         path = path or config_file()
@@ -109,9 +184,15 @@ class Settings:
             return s
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("settings root is not an object")
             return cls.from_dict(data)
         except Exception as exc:
             log.warning("Failed to load settings (%s); using defaults", exc)
+            try:
+                os.replace(path, path.with_suffix(".json.corrupt"))
+            except OSError:
+                pass
             return cls()
 
 

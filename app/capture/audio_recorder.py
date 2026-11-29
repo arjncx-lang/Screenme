@@ -22,6 +22,37 @@ _DEVICE_PROBE_INTERVAL = 2.0
 # Cooldown before re-trying an unopenable device while another stream is already active
 _UNOPENABLE_COOLDOWN = 30.0
 
+
+class _SafeWav:
+    """Thread-safe WAV writer that can be closed from another thread, so a
+    hung audio device can never leave an unfinalised (unreadable) file."""
+
+    def __init__(self, path: Path, rate: int):
+        self._lock = threading.Lock()
+        self._wf: wave.Wave_write | None = wave.open(str(path), "wb")
+        self._wf.setnchannels(2)
+        self._wf.setsampwidth(2)
+        self._wf.setframerate(rate)
+
+    def writeframes(self, data: bytes) -> None:
+        with self._lock:
+            if self._wf is not None:
+                self._wf.writeframes(data)
+
+    def close(self) -> None:
+        with self._lock:
+            wf, self._wf = self._wf, None
+        if wf is not None:
+            try:
+                wf.close()
+            except Exception:
+                pass
+
+
+def _backoff(failures: int) -> float:
+    """Retry delay that grows with consecutive failures but never gives up."""
+    return min(10.0, _HOTPLUG_RETRY_DELAY * (1 + failures // 3))
+
 # Names that almost always mean onboard / laptop mics
 _BUILTIN_HINTS = (
     "realtek",
@@ -288,6 +319,8 @@ class DualAudioRecorder:
         self._thread: threading.Thread | None = None
         self._path: Path | None = None
         self._error: str | None = None
+        self._t0: float | None = None
+        self._wav: _SafeWav | None = None
         self._frames_written = 0
         self._active_mic_name: str = ""
         self._active_sys_name: str = ""
@@ -310,10 +343,13 @@ class DualAudioRecorder:
     def active_mic_name(self) -> str:
         return self._active_mic_name
 
-    def start(self, path: Path) -> None:
+    def start(self, path: Path, t0: float | None = None) -> None:
+        """Begin capturing. *t0* (time.monotonic) is the instant the video
+        timeline started; audio is padded with silence so both share that origin."""
         if self.mode == "none":
             return
         self._path = path
+        self._t0 = t0
         self._stop.clear()
         self._error = None
         self._frames_written = 0
@@ -330,6 +366,10 @@ class DualAudioRecorder:
         self._stop.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=timeout)
+            if self._thread.is_alive():
+                log.error("Audio thread stuck (device hung?); finalising WAV anyway")
+                if self._wav is not None:
+                    self._wav.close()
         self._thread = None
         if self._path and self._path.is_file() and self._path.stat().st_size > 44:
             return self._path
@@ -343,7 +383,7 @@ class DualAudioRecorder:
             except Exception:
                 pass
 
-    def _write_silence_to_sync(self, wf: wave.Wave_write, start_mono: float) -> None:
+    def _write_silence_to_sync(self, wf: _SafeWav, start_mono: float) -> None:
         """Pad WAV with silence when a real outage/recovery gap (> ~85 ms) occurs."""
         expected = int((time.monotonic() - start_mono) * self.sample_rate)
         deficit = expected - self._frames_written
@@ -372,8 +412,6 @@ class DualAudioRecorder:
         now = time.monotonic()
         present = {m.name for m in sc.all_microphones(include_loopback=False)}
         excluded = self._prune_cooldown(self._mic_cooldown, present, now)
-        if self._mic_failures > _HOTPLUG_MAX_FAILURES and self._failed_mic_name:
-            excluded.add(self._failed_mic_name)
 
         preferred = pick_preferred_microphone(
             sc, self.mic_name, exclude_names=excluded, quiet=True
@@ -416,8 +454,6 @@ class DualAudioRecorder:
             or m.name.lower().startswith("speakers")
         }
         excluded = self._prune_cooldown(self._sys_cooldown, present, now)
-        if self._sys_failures > _HOTPLUG_MAX_FAILURES and self._failed_sys_name:
-            excluded.add(self._failed_sys_name)
 
         preferred = pick_preferred_loopback(
             sc, self.system_name, exclude_names=excluded
@@ -446,6 +482,33 @@ class DualAudioRecorder:
         return new_rec
 
     def _run(self) -> None:
+        # soundcard initialises COM only for the thread that first imports it,
+        # so every later audio thread (resume, 2nd recording) must do it itself.
+        com_ready = False
+        try:
+            import soundcard  # noqa: F401  (first import initialises COM itself)
+        except Exception:
+            pass  # _run_inner reports a missing/broken soundcard
+        try:
+            import ctypes
+
+            hr = ctypes.windll.ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+            com_ready = hr in (0, 1)  # S_OK / S_FALSE (already initialised)
+        except Exception:
+            pass
+        try:
+            self._run_inner()
+        except Exception as exc:
+            self._error = str(exc)
+            log.exception("Audio thread crashed")
+        finally:
+            if com_ready:
+                try:
+                    ctypes.windll.ole32.CoUninitialize()
+                except Exception:
+                    pass
+
+    def _run_inner(self) -> None:
         try:
             import soundcard as sc
         except ImportError as exc:
@@ -482,13 +545,13 @@ class DualAudioRecorder:
         self._path.parent.mkdir(parents=True, exist_ok=True)
 
         try:
-            with wave.open(str(self._path), "wb") as wf:
-                wf.setnchannels(2)
-                wf.setsampwidth(2)
-                wf.setframerate(self.sample_rate)
-
+            wf = _SafeWav(self._path, self.sample_rate)
+            self._wav = wf
+            try:
                 start_mono = time.monotonic()
-                last_probe = start_mono
+                if self._t0 is not None and 0 <= start_mono - self._t0 < 30:
+                    start_mono = self._t0
+                last_probe = time.monotonic()
                 mic_retry_at = start_mono + _HOTPLUG_RETRY_DELAY if mic_rec is None else 0.0
                 sys_retry_at = start_mono + _HOTPLUG_RETRY_DELAY if sys_rec is None else 0.0
 
@@ -506,7 +569,6 @@ class DualAudioRecorder:
                     if (
                         mic_rec is None
                         and self.mode in ("mic", "both")
-                        and self._mic_failures <= _HOTPLUG_MAX_FAILURES
                         and now >= mic_retry_at
                     ):
                         mic_rec = self._open_mic(sc)
@@ -518,7 +580,6 @@ class DualAudioRecorder:
                     if (
                         sys_rec is None
                         and self.mode in ("system", "both")
-                        and self._sys_failures <= _HOTPLUG_MAX_FAILURES
                         and now >= sys_retry_at
                     ):
                         sys_rec = self._open_loopback(sc)
@@ -541,20 +602,20 @@ class DualAudioRecorder:
                             self._failed_mic_name = ""
                         except Exception as exc:
                             self._mic_failures += 1
-                            self._failed_mic_name = self._active_mic_name
-                            log.warning(
-                                "mic read error #%d: %s", self._mic_failures, exc
-                            )
+                            lost = self._active_mic_name
+                            if self._mic_failures <= 3 or self._mic_failures % 20 == 0:
+                                log.warning(
+                                    "mic read error #%d: %s", self._mic_failures, exc
+                                )
                             self._exit_rec(mic_rec)
                             mic_rec = None
                             self._active_mic_name = ""
-                            mic_retry_at = time.monotonic() + _HOTPLUG_RETRY_DELAY
-                            if self._mic_failures > _HOTPLUG_MAX_FAILURES:
-                                log.warning(
-                                    "Mic %r gave %d consecutive errors; waiting for a different device",
-                                    self._failed_mic_name,
-                                    self._mic_failures,
-                                )
+                            # Never give up: back off, and retry immediately if the
+                            # device disappears and comes back (cooldown is pruned).
+                            delay = _backoff(self._mic_failures)
+                            mic_retry_at = time.monotonic() + delay
+                            if lost:
+                                self._mic_cooldown[lost] = mic_retry_at
 
                     # ── system loopback source ───────────────────
                     if sys_rec is not None:
@@ -568,20 +629,18 @@ class DualAudioRecorder:
                             self._failed_sys_name = ""
                         except Exception as exc:
                             self._sys_failures += 1
-                            self._failed_sys_name = self._active_sys_name
-                            log.warning(
-                                "system read error #%d: %s", self._sys_failures, exc
-                            )
+                            lost = self._active_sys_name
+                            if self._sys_failures <= 3 or self._sys_failures % 20 == 0:
+                                log.warning(
+                                    "system read error #%d: %s", self._sys_failures, exc
+                                )
                             self._exit_rec(sys_rec)
                             sys_rec = None
                             self._active_sys_name = ""
-                            sys_retry_at = time.monotonic() + _HOTPLUG_RETRY_DELAY
-                            if self._sys_failures > _HOTPLUG_MAX_FAILURES:
-                                log.warning(
-                                    "Loopback %r gave %d consecutive errors; waiting for a different device",
-                                    self._failed_sys_name,
-                                    self._sys_failures,
-                                )
+                            delay = _backoff(self._sys_failures)
+                            sys_retry_at = time.monotonic() + delay
+                            if lost:
+                                self._sys_cooldown[lost] = sys_retry_at
 
                     # ── full outage: sleep briefly, pad silence, and re-probe ──
                     if mic_rec is None and sys_rec is None:
@@ -612,6 +671,9 @@ class DualAudioRecorder:
                     pcm = (mixed * 32767.0).astype(np.int16)
                     wf.writeframes(pcm.tobytes())
                     self._frames_written += len(pcm)
+            finally:
+                self._wav = None
+                wf.close()
         except Exception as exc:
             self._error = str(exc)
             log.exception("Audio capture failed")

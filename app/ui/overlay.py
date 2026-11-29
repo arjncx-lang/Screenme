@@ -28,6 +28,7 @@ from app.capture.screenshot import capture_screenshot, default_screenshot_path
 from app.core.ffmpeg_finder import find_ffmpeg_info
 from app.core.paths import bin_dir
 from app.core.settings import Settings
+from app.ui.icons import app_icon, logo_pixmap
 from app.ui.settings_dialog import SettingsDialog
 from app.ui.styles import OVERLAY_STYLE
 from app.ui.win_exclude import exclude_window_from_capture, get_qt_hwnd
@@ -52,21 +53,29 @@ class ControlOverlay(QWidget):
     status_received = Signal(object)
     # (ok, message, path_str, error_str) — fired from worker threads
     screenshot_done = Signal(bool, str, str, str)
+    # error text ("" = success) from background start / pause-resume workers
+    start_finished = Signal(str)
+    pause_finished = Signal(str)
 
     def __init__(self, settings: Settings):
         super().__init__()
         self.settings = settings
         self.status_received.connect(self._apply_status)
         self.screenshot_done.connect(self._on_screenshot_done)
+        self.start_finished.connect(self._on_start_finished)
+        self.pause_finished.connect(self._on_pause_finished)
         self.recorder = ScreenRecorder(settings, on_status=self._on_recorder_status)
         self._drag_pos: QPoint | None = None
         self._excluded = False
         self._tray: QSystemTrayIcon | None = None
         self._finalizing = False  # True while recorder.stop() runs in background
         self._prompting_save = False  # True while Save Recording dialog is open
+        self._starting = False  # True while recorder.start() runs in background
+        self._pause_busy = False  # True while pause/resume runs in background
 
         self.setObjectName("OverlayRoot")
         self.setWindowTitle("Screenme")
+        self.setWindowIcon(app_icon())
         flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
         if settings.always_on_top:
             flags |= Qt.WindowType.WindowStaysOnTopHint
@@ -112,6 +121,12 @@ class ControlOverlay(QWidget):
         layout = QHBoxLayout(panel)
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(10)
+
+        self.logo = QLabel()
+        self.logo.setPixmap(logo_pixmap(26, self.devicePixelRatioF()))
+        self.logo.setFixedSize(26, 26)
+        self.logo.setToolTip("Screenme")
+        layout.addWidget(self.logo)
 
         self.dot = QLabel("●")
         self.dot.setFixedWidth(16)
@@ -194,7 +209,7 @@ class ControlOverlay(QWidget):
             return
         self._tray = QSystemTrayIcon(self)
         self._tray.setToolTip("Screenme")
-        self._tray.setIcon(self.style().standardIcon(self.style().StandardPixmap.SP_MediaPlay))
+        self._tray.setIcon(app_icon())
         menu = QMenu()
         act_show = QAction("Show controls", self)
         act_show.triggered.connect(self.show)
@@ -274,9 +289,14 @@ class ControlOverlay(QWidget):
 
     @Slot()
     def start_record(self) -> None:
-        if self._finalizing or self._prompting_save:
+        if self._finalizing or self._prompting_save or self._starting:
             return
         info = find_ffmpeg_info()
+        if not info:
+            # FFmpeg may have been added since launch; the lookup result is cached
+            find_ffmpeg_info.cache_clear()
+            info = find_ffmpeg_info()
+            self._refresh_ffmpeg_badge()
         if not info:
             QMessageBox.critical(
                 self,
@@ -287,13 +307,35 @@ class ControlOverlay(QWidget):
                 "Or install FFmpeg system-wide and restart Screenme.",
             )
             return
-        try:
-            self.recorder.settings = self.settings
-            self._reset_timer_ui()
-            self.recorder.start()
-        except Exception as exc:
-            log.exception("start failed")
-            QMessageBox.critical(self, "Cannot start", str(exc))
+
+        self.recorder.settings = self.settings
+        self._reset_timer_ui()
+        self._starting = True
+        self.btn_record.setEnabled(False)
+        self.btn_settings.setEnabled(False)
+        self.meta.setText("Starting…")
+
+        def _worker() -> None:
+            err = ""
+            try:
+                self.recorder.start()
+            except Exception as exc:
+                log.exception("start failed")
+                err = str(exc) or exc.__class__.__name__
+            self.start_finished.emit(err)
+
+        threading.Thread(target=_worker, daemon=True, name="screenme-start").start()
+
+    @Slot(str)
+    def _on_start_finished(self, err: str) -> None:
+        self._starting = False
+        if not self._finalizing:
+            self.btn_record.setEnabled(True)
+        if not self.recorder.is_active():
+            self.btn_settings.setEnabled(True)
+        if err:
+            self.meta.setText("Ready")
+            QMessageBox.critical(self, "Cannot start", err)
 
     def _default_recording_name(self) -> str:
         from datetime import datetime
@@ -398,18 +440,39 @@ class ControlOverlay(QWidget):
 
     @Slot()
     def toggle_pause(self) -> None:
+        if self._pause_busy or self._finalizing or self._starting:
+            return
         st = self.recorder.state
-        if st == RecorderState.RECORDING:
-            self.recorder.pause()
-        elif st == RecorderState.PAUSED:
+        if st not in (RecorderState.RECORDING, RecorderState.PAUSED):
+            return
+        self._pause_busy = True
+        self.btn_pause.setEnabled(False)
+
+        def _worker() -> None:
+            err = ""
             try:
-                self.recorder.resume()
+                if st == RecorderState.RECORDING:
+                    self.recorder.pause()
+                else:
+                    self.recorder.resume()
             except Exception as exc:
-                QMessageBox.warning(self, "Resume failed", str(exc))
+                log.exception("pause/resume failed")
+                err = str(exc) or exc.__class__.__name__
+            self.pause_finished.emit(err)
+
+        threading.Thread(target=_worker, daemon=True, name="screenme-pause").start()
+
+    @Slot(str)
+    def _on_pause_finished(self, err: str) -> None:
+        self._pause_busy = False
+        if self.recorder.state in (RecorderState.RECORDING, RecorderState.PAUSED):
+            self.btn_pause.setEnabled(True)
+        if err:
+            QMessageBox.warning(self, "Pause / resume failed", err)
 
     @Slot()
     def abort_record(self) -> None:
-        if self._finalizing or self._prompting_save:
+        if self._finalizing or self._prompting_save or self._starting:
             return
         self.recorder.force_abort()
         self._reset_timer_ui()
@@ -657,7 +720,12 @@ class ControlOverlay(QWidget):
 
     @Slot()
     def open_settings(self) -> None:
-        if self.recorder.is_active():
+        if (
+            self._starting
+            or self._finalizing
+            or self._pause_busy
+            or self.recorder.is_active()
+        ):
             return
         dlg = SettingsDialog(self.settings, self)
         if dlg.exec():

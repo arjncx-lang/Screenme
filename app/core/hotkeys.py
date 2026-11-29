@@ -9,6 +9,17 @@ from typing import Callable
 log = logging.getLogger("screenme.hotkeys")
 
 
+def validate_hotkey(combo: str) -> bool:
+    """True if *combo* is a valid pynput hotkey string like <ctrl>+<shift>+r."""
+    try:
+        from pynput import keyboard
+
+        keyboard.HotKey.parse((combo or "").strip().lower())
+        return True
+    except Exception:
+        return False
+
+
 class HotkeyManager:
     def __init__(self):
         self._listener = None
@@ -38,6 +49,10 @@ class HotkeyManager:
         mapping = {}
         with self._lock:
             for combo, cb in self._bindings.items():
+                # One malformed binding must not disable all the others
+                if not validate_hotkey(combo):
+                    log.warning("Ignoring invalid hotkey %r", combo)
+                    continue
                 mapping[combo] = self._wrap(cb)
 
         if not mapping:
