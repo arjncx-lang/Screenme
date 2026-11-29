@@ -29,7 +29,6 @@ from app.core.ffmpeg_finder import ffmpeg_unavailable_message, find_ffmpeg_info
 from app.core.paths import bin_dir
 from app.core.settings import Settings
 from app.ui.icons import app_icon, logo_pixmap
-from app.ui.settings_dialog import SettingsDialog
 from app.ui.styles import OVERLAY_STYLE
 from app.ui.win_exclude import exclude_window_from_capture, get_qt_hwnd
 
@@ -751,6 +750,8 @@ class ControlOverlay(QWidget):
             or self.recorder.is_active()
         ):
             return
+        from app.ui.settings_dialog import SettingsDialog
+
         dlg = SettingsDialog(self.settings, self)
         if dlg.exec():
             self.settings = dlg.settings

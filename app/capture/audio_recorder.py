@@ -7,6 +7,7 @@ import re
 import threading
 import time
 import wave
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -52,6 +53,31 @@ class _SafeWav:
 def _backoff(failures: int) -> float:
     """Retry delay that grows with consecutive failures but never gives up."""
     return min(10.0, _HOTPLUG_RETRY_DELAY * (1 + failures // 3))
+
+
+@contextmanager
+def com_thread_scope():
+    """Initialise MTA COM on the current worker thread for soundcard calls."""
+    com_ready = False
+    try:
+        import soundcard  # noqa: F401  (first import initialises COM on calling thread)
+    except Exception:
+        pass
+    try:
+        import ctypes
+
+        hr = ctypes.windll.ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+        com_ready = hr in (0, 1)  # S_OK / S_FALSE
+    except Exception:
+        ctypes = None  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        if com_ready and ctypes is not None:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
 
 # Names that almost always mean onboard / laptop mics
 _BUILTIN_HINTS = (
@@ -484,29 +510,12 @@ class DualAudioRecorder:
     def _run(self) -> None:
         # soundcard initialises COM only for the thread that first imports it,
         # so every later audio thread (resume, 2nd recording) must do it itself.
-        com_ready = False
-        try:
-            import soundcard  # noqa: F401  (first import initialises COM itself)
-        except Exception:
-            pass  # _run_inner reports a missing/broken soundcard
-        try:
-            import ctypes
-
-            hr = ctypes.windll.ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
-            com_ready = hr in (0, 1)  # S_OK / S_FALSE (already initialised)
-        except Exception:
-            pass
-        try:
-            self._run_inner()
-        except Exception as exc:
-            self._error = str(exc)
-            log.exception("Audio thread crashed")
-        finally:
-            if com_ready:
-                try:
-                    ctypes.windll.ole32.CoUninitialize()
-                except Exception:
-                    pass
+        with com_thread_scope():
+            try:
+                self._run_inner()
+            except Exception as exc:
+                self._error = str(exc)
+                log.exception("Audio thread crashed")
 
     def _run_inner(self) -> None:
         try:

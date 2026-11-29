@@ -16,7 +16,6 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Callable
 
-from app.capture.audio_recorder import DualAudioRecorder
 from app.capture.devices import resolve_capture_geometry
 from app.core.ffmpeg_finder import FFmpegInfo, find_ffmpeg_info, pick_video_encoder
 from app.core.paths import clean_stale_temp_files, temp_dir
@@ -343,6 +342,8 @@ class ScreenRecorder:
 
         audio_path: Path | None = None
         if (self.settings.audio_mode or "none").lower() != "none":
+            from app.capture.audio_recorder import DualAudioRecorder
+
             self._audio = DualAudioRecorder(
                 mode=self.settings.audio_mode,
                 sample_rate=self.settings.sample_rate,

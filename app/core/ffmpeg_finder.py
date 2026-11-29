@@ -111,6 +111,8 @@ _CACHE_LOCK = threading.Lock()
 _CACHED_INFO: FFmpegInfo | None = None
 _HAS_CACHED_INFO = False
 _LAST_PROBE_ERRORS: list[tuple[Path, str]] = []
+_BG_PROBE_LOCK = threading.Lock()
+_BG_PROBE_ACTIVE_KEY: str | None = None
 
 
 def find_ffmpeg(force_refresh: bool = False) -> Path | None:
@@ -157,16 +159,20 @@ def _clear_mem_cache() -> None:
         _LAST_PROBE_ERRORS = []
 
 
-def find_ffmpeg_info() -> FFmpegInfo | None:
+def find_ffmpeg_info(probe_encoders: bool = False) -> FFmpegInfo | None:
     """Locate a working FFmpeg installation and return its probed capabilities.
 
     Successful results are cached in memory for speed; failures are **never**
     cached so transient antivirus/Defender locks or newly placed binaries recover
     automatically without restarting Screenme.
+
+    When *probe_encoders* is False (default startup path), hardware encoder
+    benchmarking runs quietly in a background thread after FFmpeg is verified,
+    so the UI transitions to ``Ready`` in a single lightweight subprocess.
     """
     global _CACHED_INFO, _HAS_CACHED_INFO, _LAST_PROBE_ERRORS
     with _CACHE_LOCK:
-        if _HAS_CACHED_INFO and _CACHED_INFO is not None and _CACHED_INFO.ok:
+        if _HAS_CACHED_INFO and _CACHED_INFO is not None and _CACHED_INFO.ok and not probe_encoders:
             return _CACHED_INFO
 
         errors: list[tuple[Path, str]] = []
@@ -174,7 +180,7 @@ def find_ffmpeg_info() -> FFmpegInfo | None:
             try:
                 if not path.is_file():
                     continue
-                info = _probe(path)
+                info = _probe(path, probe_encoders=probe_encoders)
                 if info:
                     log.info("Using FFmpeg: %s (%s)", path, info.version)
                     log.info("Working video encoders: %s", info.working_encoders)
@@ -267,8 +273,7 @@ def _load_full_cache(path: Path, cpu_vendor: str) -> FFmpegInfo | None:
         st = path.stat()
         resolved = str(path.resolve())
         if (
-            data.get("path") == resolved
-            and data.get("size") == st.st_size
+            data.get("size") == st.st_size
             and data.get("mtime_ns") == st.st_mtime_ns
             and data.get("cpu_vendor") == cpu_vendor
             and data.get("version")
@@ -276,7 +281,7 @@ def _load_full_cache(path: Path, cpu_vendor: str) -> FFmpegInfo | None:
             and data["working_encoders"]
         ):
             log.info("FFmpeg full cache hit (%s): %s", data.get("key"), data["working_encoders"])
-            return FFmpegInfo(
+            info = FFmpegInfo(
                 path=path,
                 version=str(data["version"]),
                 working_encoders=list(data["working_encoders"]),
@@ -285,6 +290,10 @@ def _load_full_cache(path: Path, cpu_vendor: str) -> FFmpegInfo | None:
                 has_wasapi=bool(data.get("has_wasapi", False)),
                 has_ddagrab=bool(data.get("has_ddagrab", False)),
             )
+            if data.get("path") != resolved:
+                # Folder moved/re-extracted with identical binary: refresh stored path quietly
+                _save_encoder_cache(path, info, cpu_vendor)
+            return info
     except Exception as exc:
         log.debug("Full FFmpeg cache load failed: %s", exc)
     return None
@@ -355,7 +364,67 @@ def clear_encoder_cache() -> None:
     find_ffmpeg_info.cache_clear()
 
 
-def _probe(path: Path) -> FFmpegInfo | None:
+def _parse_version_from_banner(out: str) -> str | None:
+    m = re.search(r"ffmpeg\s+version\s+(\S+)", out, re.IGNORECASE)
+    if m:
+        return m.group(1)
+    low = out.lower()
+    if "libavutil" in low or "configuration:" in low:
+        return "installed"
+    return None
+
+
+def _parse_encoders(enc_out: str) -> set[str]:
+    encoders: set[str] = set()
+    for line in enc_out.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and len(parts[0]) >= 1 and parts[0][0] in "VASD":
+            encoders.add(parts[1])
+    return encoders
+
+
+def _probe_encoders_list(path: Path) -> set[str]:
+    try:
+        _, enc_out = _run_with_retry(path, ["-hide_banner", "-encoders"], timeout=20.0, retries=1)
+        return _parse_encoders(enc_out) or {"libx264"}
+    except Exception as exc:
+        log.warning("FFmpeg -encoders probe failed for %s (%s); defaulting to libx264", path, exc)
+        return {"libx264"}
+
+
+def _schedule_bg_encoder_probe(path: Path, info: FFmpegInfo, cpu_vendor: str) -> None:
+    """Test hardware encoders quietly in a daemon thread after startup is already Ready."""
+    global _BG_PROBE_ACTIVE_KEY
+    cache_path = _encoder_cache_path()
+    key = f"{path.resolve(strict=False)}|{info.version}_{cpu_vendor}"
+    with _BG_PROBE_LOCK:
+        if _BG_PROBE_ACTIVE_KEY == key:
+            return
+        _BG_PROBE_ACTIVE_KEY = key
+
+    def _worker() -> None:
+        global _BG_PROBE_ACTIVE_KEY
+        try:
+            if not path.is_file() or not cache_path.parent.exists():
+                return
+            encoders = _probe_encoders_list(path)
+            working = _probe_working_encoders(path, encoders)
+            with _CACHE_LOCK:
+                info.encoders = encoders
+                info.working_encoders = working
+            if cache_path.parent.exists():
+                _save_encoder_cache(path, info, cpu_vendor)
+        except Exception as exc:
+            log.debug("Background encoder probe failed: %s", exc)
+        finally:
+            with _BG_PROBE_LOCK:
+                if _BG_PROBE_ACTIVE_KEY == key:
+                    _BG_PROBE_ACTIVE_KEY = None
+
+    threading.Thread(target=_worker, daemon=True, name="screenme-gpu-probe").start()
+
+
+def _probe(path: Path, *, probe_encoders: bool = False) -> FFmpegInfo | None:
     from app.core.cpu_detect import get_cpu_vendor
 
     if path.stat().st_size == 0:
@@ -363,74 +432,58 @@ def _probe(path: Path) -> FFmpegInfo | None:
 
     cpu_vendor = get_cpu_vendor()
     full_cached = _load_full_cache(path, cpu_vendor)
-    if full_cached is not None:
+    if full_cached is not None and not probe_encoders:
         return full_cached
 
-    # Run -version first sequentially so Windows Defender/AV only scans the binary once.
-    rc, out = _run_with_retry(path, ["-hide_banner", "-version"], timeout=45.0, retries=2)
-    m = re.search(r"ffmpeg\s+version\s+(\S+)", out, re.IGNORECASE)
-    if m:
-        version = m.group(1)
-    elif rc == 0 and ("libavutil" in out.lower() or "configuration:" in out.lower()):
-        version = "installed"
-    else:
-        raise RuntimeError(f"-version failed (exit={rc}): {out.strip()[:160]!r}")
-
+    # One subprocess check: `ffmpeg -devices` prints both the version banner
+    # and the capture device list. Fall back to `-version` only if `-devices`
+    # executed cleanly yet lacked a version banner.
     partial_probe = False
+    dev_rc, dev_out = _run_with_retry(path, ["-devices"], timeout=35.0, retries=2)
+    version = _parse_version_from_banner(dev_out)
+    if not version:
+        rc, ver_out = _run_with_retry(path, ["-hide_banner", "-version"], timeout=35.0, retries=0)
+        version = _parse_version_from_banner(ver_out)
+        if not version:
+            raise RuntimeError(f"-version failed (exit={rc}): {ver_out.strip()[:160]!r}")
 
-    encoders: set[str] = set()
-    try:
-        _, enc_out = _run_with_retry(path, ["-hide_banner", "-encoders"], timeout=20.0, retries=1)
-        for line in enc_out.splitlines():
-            parts = line.strip().split()
-            if len(parts) >= 2 and len(parts[0]) >= 1 and parts[0][0] in "VASD":
-                encoders.add(parts[1])
-    except Exception as exc:
-        log.warning("FFmpeg -encoders probe failed for %s (%s); defaulting to libx264", path, exc)
-        encoders = {"libx264"}
-        partial_probe = True
-
-    has_gdigrab = False
-    has_dshow = False
-    has_wasapi = False
-    has_ddagrab = False
-    try:
-        dev_rc, dev_out = _run_with_retry(path, ["-hide_banner", "-devices"], timeout=20.0, retries=1)
-        if dev_rc != 0 and "Devices:" not in dev_out:
-            raise RuntimeError(f"-devices exit={dev_rc}: {dev_out.strip()[:120]!r}")
+    if "Devices:" in dev_out and (dev_rc == 0 or "gdigrab" in dev_out):
         has_gdigrab = "gdigrab" in dev_out
         has_dshow = "dshow" in dev_out
         has_wasapi = re.search(r"\bwasapi\b", dev_out) is not None
         has_ddagrab = "ddagrab" in dev_out
-    except Exception as exc:
-        log.warning(
-            "FFmpeg -devices probe failed for %s (%s); assuming standard capture devices",
-            path,
-            exc,
-        )
-        if os.name == "nt":
-            has_gdigrab = True
-            has_dshow = True
-            has_wasapi = True
+    else:
+        has_gdigrab = os.name == "nt"
+        has_dshow = os.name == "nt"
+        has_wasapi = os.name == "nt"
+        has_ddagrab = False
         partial_probe = True
 
     info = FFmpegInfo(
         path=path,
         version=version,
-        encoders=encoders,
+        encoders={"libx264"},
         has_gdigrab=has_gdigrab,
         has_dshow=has_dshow,
         has_wasapi=has_wasapi,
         has_ddagrab=has_ddagrab,
     )
 
-    cached = _load_encoder_cache(version, cpu_vendor)
+    cached = None if probe_encoders else _load_encoder_cache(version, cpu_vendor)
     if cached is not None:
         info.working_encoders = cached
+        if not partial_probe:
+            _save_encoder_cache(path, info, cpu_vendor)
+    elif probe_encoders:
+        info.encoders = _probe_encoders_list(path)
+        info.working_encoders = _probe_working_encoders(path, info.encoders)
+        if not partial_probe:
+            _save_encoder_cache(path, info, cpu_vendor)
     else:
-        info.working_encoders = _probe_working_encoders(path, encoders)
-    if not partial_probe:
-        _save_encoder_cache(path, info, cpu_vendor)
+        # Mark Ready immediately with safe libx264; test GPU encoders quietly in background.
+        info.working_encoders = ["libx264"]
+        if not partial_probe:
+            _schedule_bg_encoder_probe(path, info, cpu_vendor)
 
     return info
 
@@ -487,7 +540,7 @@ def _probe_working_encoders(ffmpeg: Path, available: set[str]) -> list[str]:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=8,          # reduced from 20 s; parallel so no extra cost
+                    timeout=4,          # local HW encoders open quickly; don't stall on hung drivers
                     creationflags=creation,
                 )
                 if proc.returncode == 0 and out.is_file() and out.stat().st_size > 0:

@@ -205,6 +205,12 @@ def build_portable(version: str) -> Path:
         check=True,
     )
 
+    # Precompile app bytecode so first portable launch skips compiling app/*.py
+    subprocess.run(
+        [str(py_dir / "python.exe"), "-m", "compileall", "-q", str(stage_dir / "app")],
+        check=True,
+    )
+
     # Smoke-check isolated imports inside the staged embeddable runtime
     env = dict(os.environ, PYTHONNOUSERSITE="1")
     subprocess.run(

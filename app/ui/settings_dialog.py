@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import copy
 import os
+import threading
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -36,6 +37,8 @@ from app.ui.region_select import RegionSelector
 
 
 class SettingsDialog(QDialog):
+    audio_devices_ready = Signal(list, list)
+
     def __init__(self, settings: Settings, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Screenme Settings")
@@ -43,6 +46,8 @@ class SettingsDialog(QDialog):
         # Work on a copy so Cancel (or a region pick) never mutates live settings
         self.settings = copy.deepcopy(settings)
         self._region_selector: RegionSelector | None = None
+        self._audio_scanning = False
+        self.audio_devices_ready.connect(self._on_audio_devices_ready)
 
         root = QVBoxLayout(self)
         tabs = QTabWidget()
@@ -192,7 +197,10 @@ class SettingsDialog(QDialog):
 
         self.mic_device = QComboBox()
         self.system_device = QComboBox()
-        self._populate_audio_devices()
+        self._populate_audio_placeholders()
+        self._refresh_audio_btn = QPushButton("Refresh devices")
+        self._refresh_audio_btn.clicked.connect(self._refresh_audio_devices)
+        self._refresh_audio_devices_async()
         form.addRow("Microphone", self.mic_device)
         form.addRow("System audio (loopback)", self.system_device)
         mic_hint = QLabel(
@@ -228,9 +236,7 @@ class SettingsDialog(QDialog):
         self.mic_noise_reduction = QCheckBox("Enable AI Noise Reduction (removes background hum/hiss)")
         form.addRow("", self.mic_noise_reduction)
 
-        refresh = QPushButton("Refresh devices")
-        refresh.clicked.connect(self._refresh_audio_devices)
-        form.addRow("", refresh)
+        form.addRow("", self._refresh_audio_btn)
 
         hint = QLabel(
             "System audio uses WASAPI loopback (what you hear). "
@@ -372,7 +378,7 @@ class SettingsDialog(QDialog):
         self._reprobe_status_lbl.setText("Probing… (may take ~20 s)")
         QApplication.processEvents()  # paint the label before blocking
         clear_encoder_cache()
-        info = find_ffmpeg_info()  # fresh probe (synchronous; user clicked knowingly)
+        info = find_ffmpeg_info(probe_encoders=True)  # explicit synchronous re-probe
         if info:
             names = info.working_encoders or ["libx264"]
             # Refresh the codec dropdown in Video tab
@@ -433,30 +439,81 @@ class SettingsDialog(QDialog):
         if path:
             self.output_dir.setText(path)
 
-    def _populate_audio_devices(self) -> None:
+    def _populate_audio_placeholders(self) -> None:
         self.mic_device.clear()
         self.system_device.clear()
         self.mic_device.addItem("Auto (prefer external mic)", "")
+        if self.settings.mic_device:
+            self.mic_device.addItem(self.settings.mic_device, self.settings.mic_device)
         self.system_device.addItem("Default system loopback", "auto")
-        try:
-            import soundcard as sc
-            from app.capture.audio_recorder import is_external_mic
+        if self.settings.system_device and self.settings.system_device != "auto":
+            self.system_device.addItem(self.settings.system_device, self.settings.system_device)
 
-            for m in sc.all_microphones(include_loopback=False):
-                tag = " [external]" if is_external_mic(m.name) else " [built-in]"
-                self.mic_device.addItem(f"{m.name}{tag}", m.name)
-            for m in sc.all_microphones(include_loopback=True):
-                if getattr(m, "isloopback", False):
-                    self.system_device.addItem(m.name, m.name)
-        except Exception:
-            pass
+    def _refresh_audio_devices_async(self) -> None:
+        if self._audio_scanning:
+            return
+        self._audio_scanning = True
+        self._refresh_audio_btn.setEnabled(False)
+        self._refresh_audio_btn.setText("Refreshing…")
+
+        def _worker() -> None:
+            mics: list[tuple[str, str]] = []
+            loops: list[str] = []
+            try:
+                from app.capture.audio_recorder import com_thread_scope, is_external_mic
+
+                with com_thread_scope():
+                    import soundcard as sc
+
+                    for m in sc.all_microphones(include_loopback=False):
+                        tag = " [external]" if is_external_mic(m.name) else " [built-in]"
+                        mics.append((f"{m.name}{tag}", m.name))
+                    for m in sc.all_microphones(include_loopback=True):
+                        if getattr(m, "isloopback", False):
+                            loops.append(m.name)
+            except Exception:
+                pass
+            try:
+                self.audio_devices_ready.emit(mics, loops)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="screenme-audio-scan").start()
+
+    @Slot(list, list)
+    def _on_audio_devices_ready(self, mics: list, loops: list) -> None:
+        self._audio_scanning = False
+        self._refresh_audio_btn.setEnabled(True)
+        self._refresh_audio_btn.setText("Refresh devices")
+
+        cur_mic = self.mic_device.currentData()
+        if cur_mic is None:
+            cur_mic = self.settings.mic_device
+        cur_sys = self.system_device.currentData() or self.settings.system_device or "auto"
+
+        self.mic_device.clear()
+        self.mic_device.addItem("Auto (prefer external mic)", "")
+        seen_mics = {""}
+        for label, name in mics:
+            self.mic_device.addItem(label, name)
+            seen_mics.add(name)
+        if cur_mic and cur_mic not in seen_mics:
+            self.mic_device.addItem(f"{cur_mic} (disconnected)", cur_mic)
+
+        self.system_device.clear()
+        self.system_device.addItem("Default system loopback", "auto")
+        seen_loops = {"auto"}
+        for name in loops:
+            self.system_device.addItem(name, name)
+            seen_loops.add(name)
+        if cur_sys and cur_sys not in seen_loops:
+            self.system_device.addItem(f"{cur_sys} (disconnected)", cur_sys)
+
+        self._select_data(self.mic_device, cur_mic or "")
+        self._select_data(self.system_device, cur_sys or "auto")
 
     def _refresh_audio_devices(self) -> None:
-        cur_mic = self.mic_device.currentData()
-        cur_sys = self.system_device.currentData()
-        self._populate_audio_devices()
-        self._select_data(self.mic_device, cur_mic)
-        self._select_data(self.system_device, cur_sys or "auto")
+        self._refresh_audio_devices_async()
 
     def _select_data(self, combo: QComboBox, data) -> None:
         for i in range(combo.count()):
