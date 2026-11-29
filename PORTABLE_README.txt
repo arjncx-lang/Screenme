@@ -1,16 +1,17 @@
-Screenme - standalone Windows package (no install required)
-============================================================
+Screenme - Windows release packages
+===================================
 
-Requirements
-- Windows 10/11 (64-bit)
-- No Python or FFmpeg install needed — everything is bundled
+Option A: Standalone zip (Screenme-standalone-v*-win64.zip)
+- No Python or FFmpeg install needed
+- Unzip anywhere and double-click Screenme.exe
 
-Quick start
-1. Unzip the entire Screenme folder anywhere (e.g. C:\Tools\Screenme)
-2. Double-click  Screenme.exe
+Option B: Portable Python + .bat zip (Screenme-portable-v*.zip)
+- Pure Python source + .bat launchers + FFmpeg (no unsigned Screenme.exe)
+- Requires Windows 10/11 + Python 3.10+ on PATH
+- First time: double-click setup.bat (creates .venv and installs deps)
+- Run: double-click run_screenme.bat
 
-Included
-- Screenme.exe + bundled runtime (_internal\)
+Bundled in both zips
 - FFmpeg + FFprobe (bin\ffmpeg.exe, bin\ffprobe.exe)
 - LICENSE
 
