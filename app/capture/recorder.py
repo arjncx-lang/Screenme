@@ -373,7 +373,7 @@ class ScreenRecorder:
             target=self._watch_process, args=(proc,), daemon=True, name="screenme-watch"
         ).start()
 
-    def _wait_ffmpeg_ready(self, proc: subprocess.Popen, timeout: float = 8.0) -> str | None:
+    def _wait_ffmpeg_ready(self, proc: subprocess.Popen, timeout: float = 20.0) -> str | None:
         """Return None when FFmpeg is capturing, or its stderr tail if it died."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:

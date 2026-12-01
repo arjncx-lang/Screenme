@@ -187,6 +187,7 @@ def find_ffmpeg_info(probe_encoders: bool = False) -> FFmpegInfo | None:
                     _CACHED_INFO = info
                     _HAS_CACHED_INFO = True
                     _LAST_PROBE_ERRORS = []
+                    warm_up_hw_encoder(info)
                     return info
                 reason = "FFmpeg returned an unrecognized version output"
                 log.warning("Probe failed for %s: %s", path, reason)
@@ -210,6 +211,18 @@ def find_ffmpeg_info(probe_encoders: bool = False) -> FFmpegInfo | None:
 
 
 find_ffmpeg_info.cache_clear = _clear_mem_cache  # type: ignore[attr-defined]
+
+
+def get_cached_ffmpeg_info() -> FFmpegInfo | None:
+    """Non-blocking: return the already-probed FFmpegInfo, or None. Safe on the UI thread."""
+    if not _CACHE_LOCK.acquire(blocking=False):
+        return None
+    try:
+        if _HAS_CACHED_INFO and _CACHED_INFO is not None and _CACHED_INFO.ok:
+            return _CACHED_INFO
+        return None
+    finally:
+        _CACHE_LOCK.release()
 
 
 def _run(ffmpeg: Path, args: list[str], timeout: float = 25.0) -> tuple[int, str]:
@@ -392,11 +405,14 @@ def _probe_encoders_list(path: Path) -> set[str]:
         return {"libx264"}
 
 
-def _schedule_bg_encoder_probe(path: Path, info: FFmpegInfo, cpu_vendor: str) -> None:
-    """Test hardware encoders quietly in a daemon thread after startup is already Ready."""
+def _schedule_bg_verify(path: Path, info: FFmpegInfo, cpu_vendor: str) -> None:
+    """Verify FFmpeg and test GPU encoders in a daemon thread; never blocks the UI.
+
+    Antivirus scans of the ~170 MB ffmpeg.exe can make the first spawn take a
+    minute or more, so this runs after the app is already Ready.
+    """
     global _BG_PROBE_ACTIVE_KEY
-    cache_path = _encoder_cache_path()
-    key = f"{path.resolve(strict=False)}|{info.version}_{cpu_vendor}"
+    key = str(path.resolve(strict=False))
     with _BG_PROBE_LOCK:
         if _BG_PROBE_ACTIVE_KEY == key:
             return
@@ -405,23 +421,46 @@ def _schedule_bg_encoder_probe(path: Path, info: FFmpegInfo, cpu_vendor: str) ->
     def _worker() -> None:
         global _BG_PROBE_ACTIVE_KEY
         try:
-            if not path.is_file() or not cache_path.parent.exists():
+            if not path.is_file():
                 return
-            encoders = _probe_encoders_list(path)
-            working = _probe_working_encoders(path, encoders)
+            rc, out = _run_with_retry(path, ["-devices"], timeout=180.0, retries=1)
+            version = _parse_version_from_banner(out)
+            if not version:
+                log.warning(
+                    "Background FFmpeg check got unexpected output (exit=%s): %r",
+                    rc,
+                    out.strip()[:160],
+                )
+                return
+            complete = "Devices:" in out and (rc == 0 or "gdigrab" in out)
             with _CACHE_LOCK:
-                info.encoders = encoders
+                info.version = version
+                if complete:
+                    info.has_gdigrab = "gdigrab" in out
+                    info.has_dshow = "dshow" in out
+                    info.has_wasapi = re.search(r"\bwasapi\b", out) is not None
+                    info.has_ddagrab = "ddagrab" in out
+            log.info("FFmpeg verified: %s (%s)", path, version)
+
+            working = _load_encoder_cache(version, cpu_vendor)
+            encoders = set(working) if working else None
+            if not working:
+                encoders = _probe_encoders_list(path)
+                working = _probe_working_encoders(path, encoders)
+            with _CACHE_LOCK:
+                info.encoders = encoders or {"libx264"}
                 info.working_encoders = working
-            if cache_path.parent.exists():
+            log.info("Working video encoders: %s", working)
+            if complete:
                 _save_encoder_cache(path, info, cpu_vendor)
         except Exception as exc:
-            log.debug("Background encoder probe failed: %s", exc)
+            log.warning("Background FFmpeg verification failed for %s: %s", path, exc)
         finally:
             with _BG_PROBE_LOCK:
                 if _BG_PROBE_ACTIVE_KEY == key:
                     _BG_PROBE_ACTIVE_KEY = None
 
-    threading.Thread(target=_worker, daemon=True, name="screenme-gpu-probe").start()
+    threading.Thread(target=_worker, daemon=True, name="screenme-ffverify").start()
 
 
 def _probe(path: Path, *, probe_encoders: bool = False) -> FFmpegInfo | None:
@@ -435,58 +474,43 @@ def _probe(path: Path, *, probe_encoders: bool = False) -> FFmpegInfo | None:
     if full_cached is not None and not probe_encoders:
         return full_cached
 
-    # One subprocess check: `ffmpeg -devices` prints both the version banner
-    # and the capture device list. Fall back to `-version` only if `-devices`
-    # executed cleanly yet lacked a version banner.
-    partial_probe = False
-    dev_rc, dev_out = _run_with_retry(path, ["-devices"], timeout=35.0, retries=2)
+    if not probe_encoders:
+        # Ready instantly with safe defaults (gdigrab + libx264); a real launch
+        # failure is still reported by the recorder when Record is pressed.
+        info = FFmpegInfo(
+            path=path,
+            version="unverified",
+            encoders={"libx264"},
+            working_encoders=["libx264"],
+            has_gdigrab=os.name == "nt",
+            has_dshow=os.name == "nt",
+        )
+        _schedule_bg_verify(path, info, cpu_vendor)
+        return info
+
+    # Explicit synchronous re-probe (Settings -> Advanced -> Re-probe encoders)
+    dev_rc, dev_out = _run_with_retry(path, ["-devices"], timeout=60.0, retries=1)
     version = _parse_version_from_banner(dev_out)
     if not version:
-        rc, ver_out = _run_with_retry(path, ["-hide_banner", "-version"], timeout=35.0, retries=0)
+        rc, ver_out = _run_with_retry(path, ["-hide_banner", "-version"], timeout=60.0, retries=0)
         version = _parse_version_from_banner(ver_out)
         if not version:
             raise RuntimeError(f"-version failed (exit={rc}): {ver_out.strip()[:160]!r}")
 
-    if "Devices:" in dev_out and (dev_rc == 0 or "gdigrab" in dev_out):
-        has_gdigrab = "gdigrab" in dev_out
-        has_dshow = "dshow" in dev_out
-        has_wasapi = re.search(r"\bwasapi\b", dev_out) is not None
-        has_ddagrab = "ddagrab" in dev_out
-    else:
-        has_gdigrab = os.name == "nt"
-        has_dshow = os.name == "nt"
-        has_wasapi = os.name == "nt"
-        has_ddagrab = False
-        partial_probe = True
-
+    complete = "Devices:" in dev_out and (dev_rc == 0 or "gdigrab" in dev_out)
     info = FFmpegInfo(
         path=path,
         version=version,
-        encoders={"libx264"},
-        has_gdigrab=has_gdigrab,
-        has_dshow=has_dshow,
-        has_wasapi=has_wasapi,
-        has_ddagrab=has_ddagrab,
+        has_gdigrab=("gdigrab" in dev_out) if complete else os.name == "nt",
+        has_dshow=("dshow" in dev_out) if complete else os.name == "nt",
+        has_wasapi=(re.search(r"\bwasapi\b", dev_out) is not None) if complete else False,
+        has_ddagrab=("ddagrab" in dev_out) if complete else False,
     )
-
-    cached = None if probe_encoders else _load_encoder_cache(version, cpu_vendor)
-    if cached is not None:
-        info.working_encoders = cached
-        if not partial_probe:
-            _save_encoder_cache(path, info, cpu_vendor)
-    elif probe_encoders:
-        info.encoders = _probe_encoders_list(path)
-        info.working_encoders = _probe_working_encoders(path, info.encoders)
-        if not partial_probe:
-            _save_encoder_cache(path, info, cpu_vendor)
-    else:
-        # Mark Ready immediately with safe libx264; test GPU encoders quietly in background.
-        info.working_encoders = ["libx264"]
-        if not partial_probe:
-            _schedule_bg_encoder_probe(path, info, cpu_vendor)
-
+    info.encoders = _probe_encoders_list(path)
+    info.working_encoders = _probe_working_encoders(path, info.encoders)
+    if complete:
+        _save_encoder_cache(path, info, cpu_vendor)
     return info
-
 
 def _probe_working_encoders(ffmpeg: Path, available: set[str]) -> list[str]:
     """Actually try opening each encoder (NVENC often listed but driver-blocked).
@@ -545,6 +569,7 @@ def _probe_working_encoders(ffmpeg: Path, available: set[str]) -> list[str]:
                 )
                 if proc.returncode == 0 and out.is_file() and out.stat().st_size > 0:
                     log.info("Encoder OK: %s", name)
+                    _HW_WARM.add(name)
                     return True
                 log.info(
                     "Encoder unavailable: %s (%s)",
@@ -572,6 +597,47 @@ def _probe_working_encoders(ffmpeg: Path, available: set[str]) -> list[str]:
 
 
 
+_HW_WARM: set[str] = set()
+_HW_WARMUP_LOCK = threading.Lock()
+_HW_WARMUP_STARTED: set[str] = set()
+
+
+def warm_up_hw_encoder(info: FFmpegInfo | None) -> None:
+    """Open the preferred GPU encoder once in the background.
+
+    The first hardware-encoder start after boot can take 10-20 s while the GPU
+    media driver loads; doing it here keeps the Record button instant.
+    """
+    if info is None or not info.ok:
+        return
+    hw = next((n for n in info.working_encoders if n != "libx264"), None)
+    if not hw:
+        return
+    with _HW_WARMUP_LOCK:
+        if hw in _HW_WARMUP_STARTED:
+            return
+        _HW_WARMUP_STARTED.add(hw)
+
+    def _worker() -> None:
+        args = ["-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                "-i", "color=c=black:s=256x256:d=0.1", "-frames:v", "1",
+                "-c:v", hw, "-pix_fmt", "yuv420p", "-f", "null", "-"]
+        t0 = time.monotonic()
+        try:
+            rc, out = _run(info.path, args, timeout=90.0)
+            if rc == 0:
+                _HW_WARM.add(hw)
+                log.info("GPU encoder %s warmed up in %.1fs", hw, time.monotonic() - t0)
+            else:
+                log.info("GPU encoder %s warm-up failed: %s", hw, out.strip()[:160])
+        except Exception as exc:
+            log.info("GPU encoder %s warm-up failed: %s", hw, exc)
+            with _HW_WARMUP_LOCK:
+                _HW_WARMUP_STARTED.discard(hw)
+
+    threading.Thread(target=_worker, daemon=True, name="screenme-hw-warmup").start()
+
+
 def pick_video_encoder(preferred: str, use_hw: bool, info: FFmpegInfo | None) -> str:
     """Return a concrete encoder that was verified to open on this machine."""
     if info is None:
@@ -590,7 +656,12 @@ def pick_video_encoder(preferred: str, use_hw: bool, info: FFmpegInfo | None) ->
 
     if use_hw:
         for name in working:
-            return name
+            if name == "libx264" or name in _HW_WARM:
+                return name
+            # Cold GPU driver init can stall the start for 10-20 s; use x264 now.
+            log.info("GPU encoder %s still warming up; using libx264 for this recording", name)
+            warm_up_hw_encoder(info)
+            break
     if "libx264" in working:
         return "libx264"
     return working[0]

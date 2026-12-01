@@ -15,6 +15,7 @@ Everything runs **on your PC** - no cloud upload.
 - Timer resets to `00:00` on Stop
 - Pause / resume, countdown, region select, global hotkeys, tray, single-instance guard
 - **Stability (v1.3.0):** audio never stops the recording — if a mic/speaker is unplugged, replugged, switched, hangs, or missing entirely, Screenme records silence for the gap, keeps retrying with back-off, and resumes automatically; if FFmpeg crashes, the part already recorded is saved as `recording_recovered.mp4`; hardware-encoder failures fall back to x264; corrupt settings are reset safely
+- **Fast start (v1.3.1):** never stuck on "Checking FFmpeg…" — the app is Ready instantly while FFmpeg is verified in the background (antivirus scans of `ffmpeg.exe` no longer block startup); the GPU encoder is warmed up after launch and Record uses x264 until it is warm, so recording starts in ~1 s
 - Logo/icon is generated in code (`python tools\make_icon.py` regenerates `assets\screenme.ico`)
 
 ## Quick start (two zero-install release packages)

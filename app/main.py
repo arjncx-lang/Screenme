@@ -125,16 +125,24 @@ def main() -> int:
             pass
 
     try:
-        # Detect CPU vendor early so FFmpeg picks the right GPU encoder
-        from app.core.cpu_detect import get_cpu_vendor
-        cpu_vendor = get_cpu_vendor()
-        log.info("CPU vendor: %s", cpu_vendor.upper())
+        # CPU vendor detection (may spawn WMI) and stale-temp cleanup run off
+        # the startup path so the window appears immediately.
+        def _background_init() -> None:
+            try:
+                from app.core.cpu_detect import get_cpu_vendor
+                log.info("CPU vendor: %s", get_cpu_vendor().upper())
+            except Exception:
+                log.exception("CPU vendor detection failed")
+            try:
+                from app.core.paths import clean_stale_temp_files
+                stale = clean_stale_temp_files()
+                if stale:
+                    log.info("Cleaned %d stale temp file(s) from a previous crash", stale)
+            except Exception:
+                log.exception("Stale temp cleanup failed")
 
-        # Clean up orphaned temp segments from previous crashes
-        from app.core.paths import clean_stale_temp_files
-        stale = clean_stale_temp_files()
-        if stale:
-            log.info("Cleaned %d stale temp file(s) from a previous crash", stale)
+        import threading
+        threading.Thread(target=_background_init, name="startup-init", daemon=True).start()
 
         # Own taskbar/notification identity (and icon) instead of python.exe's
         if sys.platform == "win32":
@@ -172,21 +180,28 @@ def main() -> int:
             QMetaObject.invokeMethod(overlay, fn, QtCoreQt.ConnectionType.QueuedConnection)
 
         def _apply_hotkeys(cur_settings: Settings) -> None:
-            hotkeys.clear()
-            hotkeys.register(cur_settings.hotkey_start_stop, lambda: _invoke("toggle_record"))
-            hotkeys.register(cur_settings.hotkey_pause, lambda: _invoke("toggle_pause"))
-            hotkeys.register(cur_settings.hotkey_cancel, lambda: _invoke("abort_record"))
-            if not hotkeys.start():
-                log.warning("Hotkeys unavailable")
+            try:
+                hotkeys.clear()
+                hotkeys.register(cur_settings.hotkey_start_stop, lambda: _invoke("toggle_record"))
+                hotkeys.register(cur_settings.hotkey_pause, lambda: _invoke("toggle_pause"))
+                hotkeys.register(cur_settings.hotkey_cancel, lambda: _invoke("abort_record"))
+                if not hotkeys.start():
+                    log.warning("Hotkeys unavailable")
+            except Exception:
+                log.exception("Hotkey setup failed; continuing without hotkeys")
 
         _apply_hotkeys(settings)
         overlay.settings_changed.connect(_apply_hotkeys)
 
         def _cleanup():
-            hotkeys.stop()
-            if overlay.recorder.is_active():
-                overlay.recorder.force_abort()
-            _release_lock()
+            try:
+                hotkeys.stop()
+                if overlay.recorder.is_active():
+                    overlay.recorder.force_abort()
+            except Exception:
+                log.exception("Cleanup error")
+            finally:
+                _release_lock()
 
         app.aboutToQuit.connect(_cleanup)
 
